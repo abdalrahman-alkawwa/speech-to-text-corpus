@@ -21,13 +21,18 @@ other engine's results.
 
 import argparse
 import gc
+import importlib.util
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 _DLL_HANDLES = []
 
 if sys.platform == "win32":
+    #site_packages contains the location where your virtual environment's installed Python packages live.
     site_packages = Path(sys.prefix) / "Lib" / "site-packages"
 
     cuda_dll_dirs = [
@@ -35,7 +40,7 @@ if sys.platform == "win32":
         site_packages / "nvidia" / "cudnn" / "bin",
         site_packages / "nvidia" / "cuda_runtime" / "bin",
     ]
-
+# os.add_dll_directory() explicitly registers DLL search directories for Python's DLL-loading mechanism.
     for dll_dir in cuda_dll_dirs:
         if dll_dir.is_dir():
             _DLL_HANDLES.append(
@@ -43,6 +48,8 @@ if sys.platform == "win32":
             )
 
     # Also expose the DLL directories through PATH.
+    # Updating PATH exposes those directories through the process environment for other components that may rely on PATH-based lookup.
+    # They provide complementary ways of making the libraries discoverable.
     os.environ["PATH"] = (
         os.pathsep.join(str(p) for p in cuda_dll_dirs if p.is_dir())
         + os.pathsep
@@ -63,6 +70,37 @@ import soundfile as sf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+def _load_project_environment() -> None:
+    """Load project .env values without overriding existing process settings."""
+    env_path = PROJECT_ROOT / ".env"
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        # Keep .env support working in existing virtualenvs until the optional
+        # requirements are refreshed. This fallback supports KEY=value and
+        # quoted values, which is enough for the project's local config file.
+        if env_path.is_file():
+            for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                key, separator, value = line.partition("=")
+                key = key.strip()
+                if not separator or not key or key in os.environ:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                os.environ[key] = value
+        return
+    load_dotenv(env_path, override=False)
+
+
+# Existing process environment variables take precedence over project .env.
+_load_project_environment()
+
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -72,7 +110,7 @@ METADATA_DIR = PROJECT_ROOT / "metadata"
 DEFAULT_DOWNLOAD_ROOT = PROJECT_ROOT / ".cache" / "whisper"
 
 EXPECTED_SAMPLE_RATE = 16000
-SAVE_EVERY_N = 10
+SAVE_EVERY_N = 10            #determines how frequently transcription progress is saved.
 
 
 # ============================================================
@@ -81,7 +119,6 @@ SAVE_EVERY_N = 10
 
 WHISPER_MODEL = "large-v3-turbo"
 WHISPER_ENGINE_TAG = "faster-whisper-large-v3-turbo"
-
 WHISPER_LANGUAGE = "auto"
 WHISPER_BEAM_SIZE = 5
 
@@ -91,13 +128,26 @@ WHISPER_BEAM_SIZE = 5
 # ============================================================
 
 COHERE_MODEL = "CohereLabs/cohere-transcribe-arabic-07-2026"
-COHERE_ENGINE_TAG = "cohere-transcribe-arabic-07-2026-local"
+COHERE_ENGINE_TAG = "cohere-transcribe-arabic-07-2026-local" 
 
 COHERE_LANGUAGE = "ar"
 SUPPORTED_COHERE_LANGUAGES = {"ar", "en"}
 # The Cohere model card's offline quick start uses 256. 512 allowed pathological
 # repetition loops to consume the entire generation budget on short clips.
 COHERE_MAX_NEW_TOKENS = 256
+
+# Gemma 4 audio input is supported by llama.cpp (not the Ollama Gemma package).
+GEMMA_ENGINE_TAG = "gemma-4-E2B-it-qat-q4_0-gguf"
+GEMMA_HF_MODEL = "google/gemma-4-E2B-it-qat-q4_0-gguf"
+GEMMA_MAX_AUDIO_SECONDS = 30
+
+# Optional ASR comparison engines. Neither is called unless explicitly
+# enabled by the pipeline and configured with credentials in the environment.
+GEMINI_ASR_MODEL = os.getenv("GEMINI_ASR_MODEL", "gemini-3.5-transcribe").strip()
+GEMINI_ENGINE_TAG = f"gemini-api-{GEMINI_ASR_MODEL}"
+GEMINI_ASR_TIMEOUT_MS = 300_000
+JAIS_ASR_ENGINE_TAG = "jais-asr-gguf-local"
+JAIS_ASR_DEFAULT_URL = "http://127.0.0.1:8080"
 
 
 # ============================================================
@@ -107,6 +157,78 @@ COHERE_MAX_NEW_TOKENS = 256
 def transcripts_path(video_id: str) -> Path:
     """Return the JSON file containing all transcripts for a video."""
     return METADATA_DIR / f"{video_id}_transcripts.json"
+
+
+def gemini_setup_status() -> Tuple[bool, str]:
+    """Return whether Gemini ASR is configured without exposing its key."""
+    if not os.getenv("GEMINI_API_KEY"):
+        return False, "Set GEMINI_API_KEY to enable Gemini transcription."
+    try:
+        installed = importlib.util.find_spec("google.genai") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        installed = False
+    if not installed:
+        return False, "Install requirements-cloud-asr.txt to enable Gemini."
+    return True, f"Ready · {GEMINI_ASR_MODEL}"
+
+
+def _new_gemini_client(api_key: str):
+    """Create a Gemini client with bounded request time and no long retries."""
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            api_version="v1beta",
+            timeout=GEMINI_ASR_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(
+                attempts=3,
+                initial_delay=3.0,
+                max_delay=10.0,
+                exp_base=2.0,
+                jitter=0.2,
+                http_status_codes=[500, 502, 503, 504],
+            ),
+        ),
+    )
+
+
+def jais_asr_setup_status() -> Tuple[bool, str]:
+    """Check whether the local Jais-ASR llama.cpp server is reachable."""
+    try:
+        installed = importlib.util.find_spec("requests") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        installed = False
+    if not installed:
+        return False, "Install the optional comparison dependencies to enable Jais-ASR."
+    base_url = os.getenv("JAIS_ASR_BASE_URL", JAIS_ASR_DEFAULT_URL).strip().rstrip("/")
+    try:
+        import requests
+        response = requests.get(f"{base_url}/health", timeout=(0.5, 1.5))
+        if not response.ok:
+            return False, f"Jais-ASR server returned HTTP {response.status_code} at {base_url}."
+    except Exception:
+        return False, (
+            f"Start the Jais-ASR llama.cpp server at {base_url} "
+            "before enabling this local model."
+        )
+    return True, f"Ready · local Jais-ASR · {base_url} · Egyptian Arabic"
+
+
+def validate_optional_asr_setup(run_gemini: bool = False, run_jais_asr: bool = False) -> None:
+    """Fail before pipeline work if a selected optional API is not ready."""
+    errors = []
+    if run_gemini:
+        ready, message = gemini_setup_status()
+        if not ready:
+            errors.append(f"Gemini: {message}")
+    if run_jais_asr:
+        ready, message = jais_asr_setup_status()
+        if not ready:
+            errors.append(f"Jais-ASR: {message}")
+    if errors:
+        raise RuntimeError("\n".join(errors))
 
 
 def load_records(path: Path) -> List[Dict[str, Any]]:
@@ -137,6 +259,9 @@ def save_records(path: Path, records: List[Dict[str, Any]]) -> None:
     temporary_path = path.with_suffix(path.suffix + ".tmp")
 
     with temporary_path.open("w", encoding="utf-8") as f:
+        #converts the Python records into JSON and writes them to the temporary file.
+        #ensure_ascii=False: preserves Arabic characters rather than converting them into escaped Unicode sequences.
+        #indent=2: formats the JSON with two spaces of indentation, making it easier for humans to read.
         json.dump(records, f, ensure_ascii=False, indent=2)
 
     os.replace(temporary_path, path)
@@ -263,10 +388,10 @@ def load_whisper():
     print(f"\nLoading Engine A: {WHISPER_MODEL}")
 
     model = WhisperModel(
-        WHISPER_MODEL,
-        device="cuda",
-        compute_type="float16",
-        download_root=str(DEFAULT_DOWNLOAD_ROOT),
+        WHISPER_MODEL,          #Which pretrained model to load.
+        device="cuda",          #Tells faster-whisper to use the NVIDIA GPU through CUDA.
+        compute_type="float16", #determines the numerical precision used for model computations.
+        download_root=str(DEFAULT_DOWNLOAD_ROOT), #Tells faster-whisper where to store downloaded model files.
     )
 
     print("Engine A loaded.")
@@ -279,8 +404,8 @@ def load_whisper():
 # ============================================================
 
 def transcribe_whisper(
-    model,
-    wav_path: Path,
+    model,               #pass that loaded model into this function
+    wav_path: Path,      #location of the audio file we want Whisper to transcribe.
     language: str = "auto",
 ) -> Dict[str, Any]:
     """
@@ -291,7 +416,7 @@ def transcribe_whisper(
     """
 
     segments, info = model.transcribe(
-        str(wav_path),
+        str(wav_path),                                     #tells Whisper which audio file to process
         language=None if language == "auto" else language,
         beam_size=WHISPER_BEAM_SIZE,
         vad_filter=False,
@@ -299,13 +424,14 @@ def transcribe_whisper(
         word_timestamps=False,
     )
 
-    text_parts = []
+    text_parts = []         #creates an empty Python list ,  to collect the text from each segment that Whisper produces.
+                           
 
-    weighted_logprob_sum = 0.0
-    total_duration = 0.0
+    weighted_logprob_sum = 0.0  #numeric accumulator , gradually collect a total based on each segment's average log probability and duration
+    total_duration = 0.0       #track the combined duration of the Whisper segments that have valid average log probabilities
 
-    no_speech_values = []
-    compression_values = []
+    no_speech_values = []     #An empty list for collecting each segment's no_speech_prob value.
+    compression_values = []   #An empty list for collecting each segment's compression_ratio value.
 
     for segment in segments:
         text_parts.append(segment.text.strip())
@@ -322,9 +448,11 @@ def transcribe_whisper(
             total_duration += duration
 
         if segment.no_speech_prob is not None:
-            no_speech_values.append(float(segment.no_speech_prob))
+            #estimate of how likely the segment is to contain no speech.
+            no_speech_values.append(float(segment.no_speech_prob))  
 
         if segment.compression_ratio is not None:
+            #how compressible the generated text is. It can help identify unusual repetitive output.
             compression_values.append(float(segment.compression_ratio))
 
     transcript = " ".join(part for part in text_parts if part).strip()
@@ -353,6 +481,90 @@ def transcribe_whisper(
     }
 
 
+def get_word_timestamps_for_regions(
+    model,
+    wav_path: Path,
+    regions: List[Dict[str, Any]],
+    language: str = "auto",
+) -> List[List[Dict[str, Any]]]:
+    """Return absolute Whisper word timings for speech/mixed regions.
+
+    The returned list aligns by index with ``regions``. A region whose
+    transcription or timing extraction fails receives an empty word list so
+    segmentation can fall back to pause detection and manual review.
+    """
+    audio, sample_rate = sf.read(str(wav_path), dtype="float32")
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+    if sample_rate != EXPECTED_SAMPLE_RATE:
+        raise ValueError(
+            f"Word timestamp extraction expects {EXPECTED_SAMPLE_RATE} Hz audio; "
+            f"received {sample_rate} Hz."
+        )
+
+    words_by_region: List[List[Dict[str, Any]]] = [[] for _ in regions]
+    model_language = None if language == "auto" else language
+
+    for region_idx, region in enumerate(regions):
+        if region.get("label") not in ("speech", "mixed"):
+            continue
+ #max to prevent negative start times, which could occur due to misalignment or errors in the segmentation process.
+        region_start = max(0.0, float(region["start_sec"]))
+#min to ensure the end time does not exceed the total duration of the audio file, 
+# which could happen if the segmentation process overestimates the region's length or if there are discrepancies in the audio file's metadata.
+        region_end = min(len(audio) / sample_rate, float(region["end_sec"])) 
+
+        #convert the region's time boundaries into sample positions so we can extract the corresponding audio.
+        #converts the calculated sample positions into whole-number indices.
+        start_sample = int(region_start * sample_rate)
+        end_sample = int(region_end * sample_rate)
+
+        if end_sample <= start_sample:
+            continue
+
+        try:
+            segments, _ = model.transcribe(
+                audio[start_sample:end_sample], #extracts only the samples between those two positions.
+                language=model_language,
+                beam_size=WHISPER_BEAM_SIZE,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                word_timestamps=True,
+            )
+            #create an empty list that will hold all the word timestamps extracted from the current region.
+            region_words: List[Dict[str, Any]] = []
+            #Outter loop 
+            #Divide the audio region into multiple internal transcription segments. This loop visits each one.
+            for segment in segments:
+                #Inner loop
+                #For each segment, we visit its individual words.
+                #if word.start contains a list of words, we iterate over that list.
+                #if word.start is None or empty, we iterate over an empty list instead.
+                for word in segment.words or []:
+                    #if either boundary is missing.We cannot create a reliable timestamp entry 
+                    if word.start is None or word.end is None:
+                        continue
+                    #build the word dictionary
+                    region_words.append({
+                        "start_sec": region_start + float(word.start),   #Convert a relative timestamp into an absolute timestamp.
+                        "end_sec": region_start + float(word.end),
+                        "text": word.word,                               #Retrieves the actual word recognized by Whisper
+                        "probability": float(word.probability),          #Retrieves Whisper's probability score for that word and converts it to a floating-point number.
+                    })
+            words_by_region[region_idx] = region_words                   #Replace the empty list for this region with the actual word timestamps we just collected.
+            print(
+                f"[Whisper alignment] Region {region_idx + 1}: "
+                f"{len(region_words)} word timestamps"
+            )
+        except Exception as exc:
+            print(
+                f"[Whisper alignment] Region {region_idx + 1} failed; "
+                f"using pause-only segmentation: {exc}"
+            )
+
+    return words_by_region
+
+
 # ============================================================
 # 9. LOAD ENGINE B — LOCAL COHERE TRANSCRIBE ARABIC
 # ============================================================
@@ -369,8 +581,8 @@ def load_cohere():
 
     try:
         from transformers import (
-            AutoProcessor,
-            CohereAsrForConditionalGeneration,
+            AutoProcessor,                      #loads the processor associated with the Cohere model.
+            CohereAsrForConditionalGeneration, #loads the actual Cohere speech recognition model.
         )
     except ImportError as exc:
         raise ImportError(
@@ -386,10 +598,12 @@ def load_cohere():
         print("\nCUDA detected.")
         print(f"GPU: {torch.cuda.get_device_name(0)}")
 
+        #free_memory: currently available GPU memory, in bytes.
+        #total_memory: total GPU memory, in bytes.
         free_memory, total_memory = torch.cuda.mem_get_info()
 
         print(
-            "GPU memory: "
+            "GPU memory: "  #in GB, calculated by dividing the byte values by 1024^3 (1 GiB = 1024^3 bytes).
             f"{free_memory / (1024 ** 3):.2f} GB free / "
             f"{total_memory / (1024 ** 3):.2f} GB total"
         )
@@ -427,11 +641,11 @@ def load_cohere():
 # ============================================================
 
 def transcribe_cohere(
-    processor,
-    model,
-    wav_path: Path,
-    language: str = COHERE_LANGUAGE,
-    language_mode: Optional[str] = None,
+    processor,                #Prepares the audio in the format Cohere expects
+    model,                    #	The already-loaded Cohere ASR model
+    wav_path: Path,           #	Path to the WAV file we're transcribing
+    language: str = COHERE_LANGUAGE,    #Language passed to Cohere; defaults to COHERE_LANGUAGE
+    language_mode: Optional[str] = None,  #Records the language mode requested by the user or pipeline
 ) -> Dict[str, Any]:
     """
     Transcribe one WAV file using local Cohere Transcribe Arabic.
@@ -466,24 +680,24 @@ def transcribe_cohere(
     inputs = processor(
         audio,
         sampling_rate=EXPECTED_SAMPLE_RATE,
-        return_tensors="pt",
+        return_tensors="pt", #This tells the processor to return its results as PyTorch tensors.
         language=language,
     )
 
-    # Move input tensors to the same device as the model.
+    # Move input tensors to the same device as the model and converts their data type to match the model..
     inputs.to(
-        model.device,
+        model.device,             
         dtype=model.dtype,
     )
 
-    with torch.inference_mode():
+    with torch.inference_mode(): #inference_mode() tells PyTorch that we're only using the model to make predictions.
         outputs = model.generate(
-            **inputs,
+            **inputs,            #unpacking 
             max_new_tokens=COHERE_MAX_NEW_TOKENS,
         )
 
     generated_tokens, hit_token_limit = _generation_diagnostics(
-        outputs=outputs,
+        outputs=outputs,    
         inputs=inputs,
         model=model,
         max_new_tokens=COHERE_MAX_NEW_TOKENS,
@@ -491,7 +705,7 @@ def transcribe_cohere(
 
     # Decode the generated tokens into text.
     decoded = processor.decode(
-        outputs,
+        outputs,                #contains the tokens generated by Cohere.
         skip_special_tokens=True,
     )
 
@@ -520,22 +734,320 @@ def transcribe_cohere(
     }
 
 
+def transcribe_gemma4(wav_path: Path, language: str = "ar") -> Dict[str, Any]:
+    """Transcribe one short audio clip with Gemma 4 through llama.cpp CLI."""
+    wav_path = Path(wav_path)
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"Gemma audio file not found: {wav_path}")
+    duration = float(sf.info(str(wav_path)).duration)
+    if duration > GEMMA_MAX_AUDIO_SECONDS:
+        raise ValueError(
+            f"Gemma 4 audio input is limited to {GEMMA_MAX_AUDIO_SECONDS} seconds; "
+            f"this segment is {duration:.1f} seconds."
+        )
+
+    configured_cli = os.environ.get("LLAMA_CLI_PATH", "").strip()
+    cli = configured_cli or shutil.which("llama-cli")
+
+    language_name = {"ar": "Arabic", "en": "English"}.get(language)
+    prompt = (
+        f"Transcribe the following speech segment in {language_name} into "
+        f"{language_name} text. "
+        if language_name else
+        "Transcribe the following speech segment in its original language. "
+    ) + "Only output the transcription, with no newlines. When transcribing numbers, write digits."
+    executable_args = [cli] if cli else []
+    if not cli:
+        llama = shutil.which("llama")
+        if llama:
+            executable_args = [llama, "cli"]
+    if not executable_args:
+        raise RuntimeError(
+            "Gemma audio transcription needs llama.cpp installed. Add llama-cli.exe "
+            "to PATH or set LLAMA_CLI_PATH to its full path. Ollama's Gemma model "
+            "does not accept audio input."
+        )
+    command = executable_args + [
+        "-hf", os.environ.get("GEMMA4_GGUF_MODEL", GEMMA_HF_MODEL),
+        "--audio", str(wav_path.resolve()), "-p", prompt,
+        "-n", "256", "-c", "8192", "-rea", "off", "--single-turn",
+        "--simple-io", "--no-display-prompt", "--no-show-timings", "--log-disable",
+    ]
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, timeout=600, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "Gemma 4 audio transcription exceeded 10 minutes. The process was stopped; "
+            "check that llama.cpp can use your GPU or try a shorter segment."
+        ) from exc
+    if completed.returncode:
+        detail_bytes = completed.stderr or completed.stdout or b"no diagnostic output"
+        detail = detail_bytes.decode("utf-8-sig", errors="replace").strip()
+        raise RuntimeError(f"llama.cpp Gemma transcription failed: {detail[-1800:]}")
+    output = (completed.stdout or b"").decode("utf-8-sig", errors="replace")
+    # Some llama.cpp builds still echo the user prompt despite --no-display-prompt.
+    # Keep only the generated response, then discard CLI timing/exit decorations.
+    if prompt in output:
+        output = output.rsplit(prompt, 1)[-1]
+    elif "Loaded media from " in output:
+        output = output.rsplit("Loaded media from ", 1)[-1]
+        lines = output.splitlines()
+        for line_index, line in enumerate(lines):
+            if line.lstrip().startswith(">"):
+                output = "\n".join(lines[line_index + 1:])
+                break
+    for decoration in ("[ Prompt:", "Exiting..."):
+        if decoration in output:
+            output = output.split(decoration, 1)[0]
+    transcript = " ".join(output.split()).strip()
+    if not transcript:
+        raise RuntimeError("Gemma 4 returned an empty transcript.")
+    return {
+        "asr_c_engine": GEMMA_ENGINE_TAG,
+        "asr_c_text": transcript,
+        "asr_c_language": "ar" if language == "auto" else language,
+    }
+
+
+def transcribe_video_c(
+    video_id: str,
+    limit: Optional[int] = None,
+    force: bool = False,
+    language: str = "auto",
+) -> None:
+    """Run optional Gemma 4 audio ASR for a video's segment records."""
+    path = transcripts_path(video_id)
+    records = load_records(path)
+    processed = 0
+    for record in records:
+        if limit is not None and processed >= limit:
+            break
+        if not force and record.get("asr_c_text"):
+            continue
+        sid = record.get("segment_id", "unknown")
+        print(f"\n[Engine C · Gemma 4] {sid}")
+        result = transcribe_gemma4(find_segment_audio(video_id, record), language)
+        record.update(result)
+        processed += 1
+        save_records(path, records)
+        print(f"Transcript: {result['asr_c_text']}")
+    print(f"\nGemma 4 finished for {video_id}. Processed: {processed}")
+
+
+def transcribe_gemini_api(
+    wav_path: Path,
+    client=None,
+    language: str = "auto",
+) -> Dict[str, Any]:
+    """Transcribe a segment with Gemini while preserving its spoken dialect."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Set GEMINI_API_KEY before running Gemini ASR.")
+    if client is None:
+        try:
+            client = _new_gemini_client(api_key)
+        except ImportError as exc:
+            raise RuntimeError(
+                "Gemini ASR needs the optional google-genai dependency. "
+                "Install requirements-cloud-asr.txt."
+            ) from exc
+
+    wav_path = Path(wav_path)
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"Gemini audio file not found: {wav_path}")
+    uploaded_audio = None
+    try:
+        uploaded_audio = client.files.upload(file=wav_path)
+        transcription_config = {"mode": {"type": "verbatim"}}
+        if language == "ar":
+            transcription_config["language_codes"] = ["ar-EG"]
+        elif language == "en":
+            transcription_config["language_codes"] = ["en-US"]
+        response = client.interactions.create(
+            model=GEMINI_ASR_MODEL,
+            input=[
+                {
+                    "type": "audio",
+                    "uri": uploaded_audio.uri,
+                    "mime_type": uploaded_audio.mime_type or "audio/wav",
+                }
+            ],
+            generation_config={
+                "transcription_config": transcription_config,
+            },
+            timeout=GEMINI_ASR_TIMEOUT_MS / 1000,
+        )
+        transcript = " ".join((response.output_text or "").split()).strip()
+    finally:
+        if uploaded_audio is not None and getattr(uploaded_audio, "name", None):
+            try:
+                client.files.delete(name=uploaded_audio.name)
+            except Exception as cleanup_error:
+                print(f"[Gemini] Could not delete temporary uploaded audio: {cleanup_error}")
+    if not transcript:
+        raise RuntimeError("Gemini returned an empty transcript.")
+    return {
+        "asr_d_engine": GEMINI_ENGINE_TAG,
+        "asr_d_text": transcript,
+        "asr_d_language": language if language != "auto" else "",
+        "asr_d_status": "transcribed",
+    }
+
+
+def transcribe_jais_asr_api(wav_path: Path, language: str = "EG") -> Dict[str, Any]:
+    """Transcribe one segment using the local Jais-ASR OpenAI-compatible API."""
+    try:
+        import requests
+    except ImportError as exc:
+        raise RuntimeError(
+            "Jais-ASR's local API client needs requests. "
+            "Install requirements-cloud-asr.txt."
+        ) from exc
+    wav_path = Path(wav_path)
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"Jais-ASR audio file not found: {wav_path}")
+    base_url = os.getenv("JAIS_ASR_BASE_URL", JAIS_ASR_DEFAULT_URL).strip().rstrip("/")
+    language_code = "EG" if language in ("auto", "ar", "ar-EG", "EG") else language
+    with wav_path.open("rb") as audio_file:
+        response = requests.post(
+            f"{base_url}/v1/audio/transcriptions",
+            files={"file": (wav_path.name, audio_file, "audio/wav")},
+            data={"language": language_code},
+            timeout=(10, 300),
+        )
+    if not response.ok:
+        raise RuntimeError(
+            f"Jais-ASR server returned HTTP {response.status_code}: {response.text[:1200]}"
+        )
+    try:
+        payload = response.json()
+        transcript = str(payload.get("text", "")).strip()
+        detected_language = str(payload.get("language") or language_code)
+    except ValueError:
+        transcript = response.text.strip()
+        detected_language = language_code
+    transcript = " ".join(transcript.split())
+    # Jais sometimes prefixes its recognized text with the selected dialect
+    # code. That marker is metadata, not spoken content, so omit it from saved
+    # transcripts and downstream WER comparisons.
+    transcript = re.sub(r"^\[EG\]\s*", "", transcript, count=1, flags=re.IGNORECASE)
+    if not transcript:
+        raise RuntimeError("Jais-ASR returned an empty transcript.")
+    return {
+        "asr_f_engine": JAIS_ASR_ENGINE_TAG,
+        "asr_f_text": transcript,
+        "asr_f_language": detected_language,
+        "asr_f_status": "transcribed",
+    }
+
+
+def _transcribe_video_optional(
+    video_id: str,
+    engine_letter: str,
+    engine_label: str,
+    transcribe_one,
+    limit: Optional[int] = None,
+    force: bool = False,
+    continue_on_error: bool = False,
+) -> None:
+    """Run an optional ASR engine on the same saved segment WAVs."""
+    path = transcripts_path(video_id)
+    records = load_records(path)
+    text_field = f"asr_{engine_letter}_text"
+    processed = skipped = failed = 0
+    for record in records:
+        if limit is not None and processed >= limit:
+            break
+        if not force and record.get(text_field):
+            skipped += 1
+            continue
+        sid = record.get("segment_id", "unknown")
+        print(f"\n[{engine_label}] {sid}")
+        try:
+            result = transcribe_one(find_segment_audio(video_id, record))
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            failed += 1
+            record[f"asr_{engine_letter}_status"] = "failed"
+            record[f"asr_{engine_letter}_error"] = str(exc)[:1200]
+            save_records(path, records)
+            print(
+                f"[{engine_label}] {sid} failed after retries; "
+                f"continuing to the next segment: {exc}"
+            )
+            continue
+        record.update(result)
+        processed += 1
+        # Save each response immediately so an API timeout or quota error never
+        # discards completed comparison transcripts.
+        save_records(path, records)
+        print(f"Transcript: {result[text_field]}")
+    print(
+        f"\n{engine_label} finished for {video_id}. "
+        f"Processed: {processed}, skipped: {skipped}, failed: {failed}"
+    )
+
+
+def transcribe_video_gemini(
+    video_id: str,
+    limit: Optional[int] = None,
+    force: bool = False,
+    language: str = "auto",
+) -> None:
+    """Run optional Gemini audio ASR over the segment manifest."""
+    validate_optional_asr_setup(run_gemini=True)
+    client = _new_gemini_client(os.environ["GEMINI_API_KEY"].strip())
+    try:
+        _transcribe_video_optional(
+            video_id, "d", "Engine D · Gemini",
+            lambda path: transcribe_gemini_api(
+                path, client=client, language=language
+            ),
+            limit=limit, force=force,
+            continue_on_error=True,
+        )
+    finally:
+        close_client = getattr(client, "close", None)
+        if callable(close_client):
+            close_client()
+
+
+def transcribe_video_jais_asr(
+    video_id: str,
+    limit: Optional[int] = None,
+    force: bool = False,
+    language: str = "auto",
+) -> None:
+    """Run optional local Jais-ASR over the segment manifest."""
+    validate_optional_asr_setup(run_jais_asr=True)
+    _transcribe_video_optional(
+        video_id, "f", "Engine F · local Jais-ASR Egyptian Arabic",
+        lambda path: transcribe_jais_asr_api(path, language="EG" if language == "auto" else language),
+        limit=limit, force=force,
+    )
+
+
 def _generation_diagnostics(outputs, inputs, model, max_new_tokens: int) -> Tuple[int, bool]:
     """Return generated-token count and whether generation stopped at its cap."""
-    sequences = getattr(outputs, "sequences", outputs)
-    shape = getattr(sequences, "shape", ())
+    sequences = getattr(outputs, "sequences", outputs) #"Give me outputs.sequences if available; otherwise, just use outputs."
+    shape = getattr(sequences, "shape", ())            #We're asking for the shape attribute of sequences. shape = (number of outputs,number of positions in each output). If sequences doesn't have a shape attribute, we default to an empty tuple ().
     if not shape:
         return 0, False
-
-    sequence_length = int(shape[-1])
-    decoder_inputs = inputs.get("decoder_input_ids")
+  #We're extracting the number of token positions in the generated sequence, as the last dimension of the shape tuple(negative index means counting from the end.)
+    
+    sequence_length = int(shape[-1]) #everything in the final sequence.
+  
+    decoder_inputs = inputs.get("decoder_input_ids") #IDs supplied to the decoder as its initial input.
     if decoder_inputs is not None:
-        prompt_length = int(decoder_inputs.shape[-1])
+        prompt_length = int(decoder_inputs.shape[-1]) #the number of positions already supplied to the decoder before generation began.
     else:
         # Encoder-decoder generation normally begins with one decoder-start token.
         prompt_length = 1 if getattr(model, "generation_config", None) is not None else 0
 
-    generated_tokens = max(0, sequence_length - prompt_length)
+    generated_tokens = max(0, sequence_length - prompt_length) #tells us how many new tokens were generated.
     if generated_tokens < max_new_tokens:
         return generated_tokens, False
 
@@ -559,13 +1071,20 @@ def _generation_diagnostics(outputs, inputs, model, max_new_tokens: int) -> Tupl
     return generated_tokens, last_token not in eos_ids
 
 
+
 def _transcript_quality_flags(text: str) -> List[str]:
     """Flag obvious decoder degeneration without changing the raw transcript."""
+
     flags = []
     words = text.split()
 
+    # ---------------------------------------------------------
+    # 1. Detect consecutive repetition of the same word.
+    # ---------------------------------------------------------
+
     longest_word_run = 1
     current_word_run = 1
+
     for previous, current in zip(words, words[1:]):
         current_word_run = current_word_run + 1 if current == previous else 1
         longest_word_run = max(longest_word_run, current_word_run)
@@ -573,17 +1092,30 @@ def _transcript_quality_flags(text: str) -> List[str]:
     if longest_word_run >= 8:
         flags.append("repetition_loop")
 
+    # ---------------------------------------------------------
+    # 2. Detect unusually long consecutive character repetition.
+    # ---------------------------------------------------------
+
+    longest_char_run = 1
+    current_char_run = 1
+
     visible = [char for char in text if not char.isspace()]
-    if len(visible) >= 16 and visible:
-        most_common_fraction = max(text.count(char) for char in set(visible)) / len(visible)
-        if most_common_fraction >= 0.8:
-            flags.append("character_loop")
+
+    for previous, current in zip(visible, visible[1:]):
+        current_char_run = current_char_run + 1 if current == previous else 1
+        longest_char_run = max(longest_char_run, current_char_run)
+
+    if longest_char_run >= 12:
+        flags.append("character_loop")
+
+    # ---------------------------------------------------------
+    # 3. Detect extremely long words with very few unique characters.
+    # ---------------------------------------------------------
 
     if any(len(word) >= 40 and len(set(word)) <= 3 for word in words):
         flags.append("character_loop")
 
     return sorted(set(flags))
-
 
 # ============================================================
 # 11. TRANSCRIBE ALL SEGMENTS — ENGINE A
@@ -615,6 +1147,7 @@ def transcribe_video(
     skipped = 0
 
     try:
+        #record is the metadata dictionary
         for record in records:
 
             if limit is not None and processed >= limit:
@@ -627,24 +1160,28 @@ def transcribe_video(
                 continue
 
             segment_id = record.get("segment_id", "unknown")
-            wav_path = find_segment_audio(video_id, record)
+            wav_path = find_segment_audio(video_id, record)     #the filesystem path to the actual audio file.
 
             print(f"\n[Engine A] {segment_id}")
 
             result = transcribe_whisper(model, wav_path, language=language)
 
-            record.update(result)
+            record.update(result)  #adds the key-value pairs from result to record, replacing existing values with matching keys.
 
             processed += 1
 
             print(f"Transcript: {result['asr_a_text']}")
 
+#Periodically save the updated transcript records to disk after every SAVE_EVERY_N segments processed. 
+# #This ensures that progress is not lost in case of interruptions or errors during processing.
             if processed % SAVE_EVERY_N == 0:
                 save_records(path, records)
                 print("Progress saved.")
 
-        save_records(path, records)
+        save_records(path, records)  #ensure the remaining changes are saved, even if the final processed count wasn't a multiple of SAVE_EVERY_N.
 
+#if function loaded a model itself, it deletes the local reference and calls unload_model() to help release memory.
+#finally executes whether the try block finishes normally or exits because of an exception.
     finally:
         if own_model:
             del model
@@ -709,6 +1246,7 @@ def transcribe_video_b(
                 else detected_language
             )
             if target_language not in SUPPORTED_COHERE_LANGUAGES:
+                #segment was skipped because its language isn't supported.Cohere was not called.
                 result = {
                     "asr_b_engine": COHERE_ENGINE_TAG,
                     "asr_b_text": "",

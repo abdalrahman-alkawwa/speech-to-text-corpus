@@ -10,7 +10,7 @@ Stage 1: Ingestion & Metadata
 Stage 2: Audio Extraction & Validation
 Stage 3: Waveform & Spectrogram Visualization
 Stage 4: 4-Class Region Classification
-Stage 5: Speech Segmentation into 5-15s Clips
+Stage 5: Pause/Whisper-word-boundary Speech Segmentation
 Stage 6: Signal-to-Noise Ratio per clip
 Stage 7: ASR Transcription (Whisper + Cohere)
 Stage 8: Arabic Transcript Normalization
@@ -174,6 +174,9 @@ def _archive_stale_outputs(
         "_snr.json",
         "_transcripts.json",
         "_review.csv",
+        "_arabic_summary.json",
+        "_review_summary.json",
+        "_diarization.json",
     ):
 
         path = Path(metadata_dir) / f"{video_id}{suffix}"
@@ -293,6 +296,13 @@ def run_pipeline(
     transcription_limit: int = None,
     progress_callback=None,
     transcription_language: str = "auto",
+    segment_min_duration_sec: float = 5.0,
+    segment_max_duration_sec: float = 15.0,
+    run_gemma_asr: bool = False,
+    run_gemini_asr: bool = False,
+    run_jais_asr: bool = False,
+    cloud_asr_limit: Optional[int] = 20,
+    run_diarization: bool = False,
 ) -> dict:
     """
     Execute the complete Arabic speech corpus pipeline.
@@ -322,6 +332,20 @@ def run_pipeline(
         ``auto`` uses Whisper's language detection and routes Cohere to Arabic
         or English per segment. ``ar`` and ``en`` force that language.
 
+    run_diarization:
+        Run local speaker diarization and create reviewed speaker-turn transcripts.
+
+    run_gemini_asr / run_jais_asr:
+        Optionally compare Gemini with a local Jais-ASR server.
+
+    cloud_asr_limit:
+        Maximum number of segments sent to each optional comparison engine.
+
+    segment_min_duration_sec / segment_max_duration_sec:
+        Preferred duration range for exported speech segments. In strict
+        word-boundary mode, a segment may exceed the maximum if no suitable
+        pause is found.
+
     progress_callback:
         Optional callable receiving a short message before each pipeline stage.
 
@@ -333,6 +357,24 @@ def run_pipeline(
     # --------------------------------------------------------
     # Resolve input source
     # --------------------------------------------------------
+
+    if segment_min_duration_sec <= 0 or segment_max_duration_sec <= segment_min_duration_sec:
+        raise ValueError("Segment limits must satisfy 0 < minimum < maximum.")
+    if cloud_asr_limit is not None and cloud_asr_limit < 1:
+        raise ValueError("cloud_asr_limit must be positive or None.")
+
+    cloud_comparison_limit = cloud_asr_limit
+    if transcription_limit is not None:
+        cloud_comparison_limit = (
+            min(cloud_asr_limit, transcription_limit)
+            if cloud_asr_limit is not None
+            else transcription_limit
+        )
+
+    transcriber.validate_optional_asr_setup(
+        run_gemini=run_gemini_asr,
+        run_jais_asr=run_jais_asr,
+    )
 
     kind, source = resolve_source(url)
 
@@ -419,20 +461,52 @@ def run_pipeline(
         output_path=regions_file,
     )
 
+    word_timestamps_by_region = None
+    _banner(">>> STAGE 5 PREPARATION: WHISPER WORD TIMESTAMPS")
+    report_stage("Stage 5/9 · getting word boundaries from the existing Whisper model")
+    alignment_model = None
+    try:
+        alignment_model = transcriber.load_whisper()
+        word_timestamps_by_region = transcriber.get_word_timestamps_for_regions(
+            model=alignment_model,
+            wav_path=wav_path,
+            regions=regions,
+            language=transcription_language,
+        )
+    except Exception as exc:
+        # Keep segmentation available when Whisper cannot provide alignments.
+        print(
+            "[pipeline] Whisper word-timestamp pass failed; "
+            f"continuing with pause-based segmentation: {exc}"
+        )
+        word_timestamps_by_region = None
+    finally:
+        if alignment_model is not None:
+            del alignment_model
+            transcriber.unload_model()
+
     # ========================================================
     # STAGE 5: SPEECH SEGMENTATION
     # ========================================================
 
     _banner(
-        ">>> STAGE 5: SPEECH SEGMENTATION (5-15s CLIPS)"
+        ">>> STAGE 5: PAUSE/WHISPER-WORD-BASED SPEECH SEGMENTATION "
+        f"({segment_min_duration_sec:g}-{segment_max_duration_sec:g}s preferred)"
     )
-    report_stage("Stage 5/9 · segmenting speech and mixed regions at pauses")
+    report_stage(
+        "Stage 5/9 · segmenting speech at pauses or Whisper word boundaries "
+        f"({segment_min_duration_sec:g}-{segment_max_duration_sec:g}s preferred range)"
+    )
 
     segments = export_segments(
         wav_path=wav_path,
         regions=regions,
         video_id=video_id,
         max_segments=max_segments,
+        min_segment_duration_sec=segment_min_duration_sec,
+        max_segment_duration_sec=segment_max_duration_sec,
+        strict_word_boundaries=True,
+        word_timestamps_by_region=word_timestamps_by_region,
     )
 
     # Validate segmentation output.
@@ -507,6 +581,7 @@ def run_pipeline(
 
     transcripts_path = None
     triage_summary_path = None
+    diarization_path = None
 
     if run_transcription:
 
@@ -595,6 +670,105 @@ def run_pipeline(
                 force=False,
                 language=transcription_language,
             )
+            if run_jais_asr:
+                report_stage("Stage 7/9 · comparing segments with local Jais-ASR · EG")
+                transcriber.transcribe_video_jais_asr(
+                    video_id,
+                    limit=cloud_comparison_limit,
+                    force=False,
+                    language=transcription_language,
+                )
+            if run_gemma_asr:
+                report_stage("Stage 7/9 · transcribing selected segments with optional Gemma 4 audio ASR")
+                transcriber.transcribe_video_c(
+                    video_id,
+                    limit=transcription_limit,
+                    force=False,
+                    language=transcription_language,
+                )
+            # Run cloud Gemini after every local comparison. If its API call
+            # fails or times out, retain the completed local transcripts and
+            # continue through normalization and triage.
+            if run_gemini_asr:
+                report_stage("Stage 7/9 · comparing segments with Gemini audio ASR (last comparison)")
+                try:
+                    transcriber.transcribe_video_gemini(
+                        video_id,
+                        limit=cloud_comparison_limit,
+                        force=False,
+                        language=transcription_language,
+                    )
+                except Exception as exc:
+                    print(
+                        "[pipeline] Gemini comparison failed; continuing with "
+                        f"saved model outputs. Details: {exc}"
+                    )
+                    report_stage(
+                        "Stage 7/9 · Gemini unavailable; continuing with saved model outputs"
+                    )
+
+            if run_diarization:
+                try:
+                    from src import diarizer
+
+                    report_stage("Stage 7/9 · identifying speaker turns in the full recording")
+                    diarization_result = diarizer.diarize_recording(wav_path)
+                    diarization_path = diarizer.save_diarization(video_id, diarization_result)
+                    diarized_segments = diarizer.map_turns_to_segments(
+                        diarization_result["turns"], segments
+                    )
+
+                    # Run turn-level ASR only for the selected ASR subset when a limit is set.
+                    turn_segment_count = (
+                        min(len(diarized_segments), int(transcription_limit))
+                        if transcription_limit is not None else len(diarized_segments)
+                    )
+                    whisper_for_turns = None
+                    try:
+                        whisper_for_turns = transcriber.load_whisper()
+                        transcribed_turn_segments = diarizer.transcribe_turn_text(
+                            wav_path,
+                            diarized_segments[:turn_segment_count],
+                            whisper_for_turns,
+                            language=transcription_language,
+                        )
+                    finally:
+                        if whisper_for_turns is not None:
+                            del whisper_for_turns
+                            transcriber.unload_model()
+
+                    transcribed_by_id = {
+                        segment["segment_id"]: segment
+                        for segment in transcribed_turn_segments
+                    }
+                    diarized_segments = [
+                        transcribed_by_id.get(segment["segment_id"], segment)
+                        for segment in diarized_segments
+                    ]
+                    segments_manifest = METADATA_DIR / f"{video_id}_segments.json"
+                    with segments_manifest.open("w", encoding="utf-8") as handle:
+                        json.dump(diarized_segments, handle, ensure_ascii=False, indent=2)
+                    transcript_records = transcriber.load_records(transcripts_path)
+                    segment_turns = {
+                        segment["segment_id"]: segment.get("speaker_turns", [])
+                        for segment in diarized_segments
+                    }
+                    for record in transcript_records:
+                        record["speaker_turns"] = segment_turns.get(record.get("segment_id"), [])
+                    transcriber.save_records(transcripts_path, transcript_records)
+                    segments = diarized_segments
+                    print(
+                        f"[pipeline] Speaker turns saved to {diarization_path}; "
+                        f"mapped across {len(segments)} segments."
+                    )
+                except Exception as exc:
+                    print(
+                        "[pipeline] Speaker diarization failed; continuing with "
+                        f"the saved ASR transcripts. Details: {exc}"
+                    )
+                    report_stage(
+                        "Stage 7/9 · speaker diarization unavailable; continuing with ASR results"
+                    )
 
             # Confirm the transcript file still exists.
             if not transcripts_path.is_file():
@@ -752,6 +926,7 @@ def run_pipeline(
         "archived_results": archived,
         "snr_records": snr_records,
         "transcripts_path": transcripts_path,
+        "diarization_path": diarization_path,
         "triage_summary_path": triage_summary_path,
     }
 

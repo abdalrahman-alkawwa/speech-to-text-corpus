@@ -15,7 +15,7 @@ yt-dlp[default]
 
 # Speech recognition
 faster-whisper
-transformers
+transformers>=5.4.0
 
 # Speech activity detection
 silero-vad

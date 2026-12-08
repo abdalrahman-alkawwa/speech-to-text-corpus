@@ -236,6 +236,10 @@ def extract_audio(
     "-y" if overwrite else "-n",
     "-i", str(input_file),
     "-vn",
+    # Some downloaded Opus/WebM files have overlapping or discontinuous packet
+    # timestamps. Sync decoded samples to the media timeline so the WAV duration
+    # stays aligned with the source instead of concatenating every decoded frame.
+    "-af", "aresample=async=1:first_pts=0",
     "-ac", str(channels),
     "-ar", str(sample_rate),
     "-sample_fmt", "s16",

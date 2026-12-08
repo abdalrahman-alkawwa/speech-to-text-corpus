@@ -226,7 +226,8 @@ def get_video_id(info: Dict[str, Any], url: str) -> str:
 def prepare_processed_audio(
     raw_path: Path,
     video_id: str,
-    file_stem: str
+    file_stem: str,
+    expected_duration: Optional[float] = None,
 ) -> Path:
     """
     Find an existing processed WAV or generate a new one.
@@ -239,15 +240,32 @@ def prepare_processed_audio(
     Reuses an existing WAV to avoid unnecessary processing.
     """
 
-    # Check whether this video already has a processed WAV.
+    # Existing WAVs are reused only when their duration agrees with the source.
+    # Otherwise they may be stale or may have been extracted from broken media
+    # timestamps; regenerate using the timestamp-aware FFmpeg filter below.
     existing_wav = find_existing_processed_wav(video_id)
 
     if existing_wav:
+        existing_duration = validate_audio(existing_wav)["duration_seconds"]
+        if expected_duration is None or abs(existing_duration - expected_duration) <= max(
+            5.0, expected_duration * 0.02
+        ):
+            print(
+                f"[ingest] Reusing processed audio: "
+                f"{existing_wav.name}"
+            )
+            return existing_wav
         print(
-            f"[ingest] Reusing processed audio: "
-            f"{existing_wav.name}"
+            f"[ingest] Processed WAV is {existing_duration:.2f}s but source is "
+            f"{expected_duration:.2f}s; re-extracting to correct the duration."
         )
-        return existing_wav
+        return extract_audio(
+            input_path=raw_path,
+            output_path=existing_wav,
+            sample_rate=16000,
+            channels=1,
+            overwrite=True,
+        )
 
     # Define where the newly extracted WAV will be stored.
     output_path = PROCESSED_DIR / f"{file_stem}.wav"
@@ -453,13 +471,29 @@ def ingest_video(
     extracted_wav = prepare_processed_audio(
         raw_path=raw_path,
         video_id=video_id,
-        file_stem=file_stem
+        file_stem=file_stem,
+        expected_duration=(
+            float(info["duration"])
+            if info.get("duration") is not None
+            else None
+        ),
     )
 
     # --------------------------------------------------------
     # STEP 6: Validate the processed audio properties.
     # --------------------------------------------------------
     audio_validation = validate_audio(extracted_wav)
+    expected_duration = info.get("duration")
+    if expected_duration is not None:
+        expected_duration = float(expected_duration)
+        actual_duration = float(audio_validation["duration_seconds"])
+        duration_tolerance = max(5.0, expected_duration * 0.02)
+        if abs(actual_duration - expected_duration) > duration_tolerance:
+            raise ValueError(
+                "Processed audio duration does not match the source video "
+                f"({actual_duration:.2f}s vs {expected_duration:.2f}s). "
+                "Transcription stopped to avoid creating segments with incorrect timing."
+            )
     print(
     f"[ingest] Audio validated: "
     f"{audio_validation['duration_seconds']}s, "

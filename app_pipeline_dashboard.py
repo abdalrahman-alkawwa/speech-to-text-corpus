@@ -1,0 +1,1917 @@
+"""Arabic Speech Corpus Studio: pipeline, segment review, and CSV export."""
+
+import io
+import html
+import base64
+import json
+import sys
+import csv
+import math
+import re
+import time
+from pathlib import Path
+from datetime import datetime, timezone
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import pandas as pd
+import numpy as np
+import soundfile as sf
+import streamlit as st
+import streamlit.components.v1 as components
+import matplotlib.pyplot as plt
+from scipy.signal import spectrogram
+
+from src import review_store as rs
+from src import transcriber as asr_transcriber
+from src.pipeline import run_pipeline
+from src.snr_estimator import estimate_wada_snr
+
+META = PROJECT_ROOT / "metadata"
+LABELS = ["speech", "music", "mixed"]
+QUALITIES = ["", "clean", "noisy"]
+TRIAGE_LABELS = ["difficult", "human_choice", "review_needed", "accepted"]
+
+st.set_page_config(
+    page_title="Arabic Speech Corpus Studio",
+    page_icon="🎙️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+st.markdown(
+    """<style>
+    :root {
+        --cs-bg: #10131b;
+        --cs-panel: #171c27;
+        --cs-panel-2: #1d2431;
+        --cs-line: rgba(168, 183, 205, .15);
+        --cs-text: #edf1f7;
+        --cs-muted: #9ba8bb;
+        --cs-accent: #e15b70;
+        --cs-accent-2: #f08a72;
+        --cs-teal: #56c5b5;
+    }
+    .stApp { background: radial-gradient(ellipse at 72% -12%, rgba(91, 106, 150, .18), transparent 38%), var(--cs-bg); }
+    .block-container { max-width: 1500px; padding-top: 1.55rem; padding-bottom: 3rem; }
+    h1, h2, h3 { letter-spacing: -.035em; }
+    h1 { font-size: 2.25rem !important; font-weight: 760 !important; }
+    h2 { font-weight: 700 !important; }
+    [data-testid="stCaptionContainer"] p { color: var(--cs-muted); }
+
+    /* Sidebar: quieter navigation, stronger identity and compact stats */
+    section[data-testid="stSidebar"] { background: #111620; border-right: 1px solid var(--cs-line); }
+    section[data-testid="stSidebar"] > div { padding-top: 1.4rem; }
+    section[data-testid="stSidebar"] [data-testid="stRadio"] label { padding: .52rem .65rem; border-radius: 9px; }
+    section[data-testid="stSidebar"] [data-testid="stRadio"] label:hover { background: rgba(255,255,255,.055); }
+    section[data-testid="stSidebar"] [data-testid="stMetric"] { background: #1a2230; border: 1px solid var(--cs-line); border-radius: 12px; padding: .7rem; }
+    section[data-testid="stSidebar"] [data-testid="stMetricLabel"] { font-size: .72rem; }
+    section[data-testid="stSidebar"] [data-testid="stMetricValue"] { font-size: 1.45rem; font-weight: 750; }
+
+    /* Forms and controls */
+    [data-testid="stForm"] { background: transparent; border: 0; padding: 0; }
+    div[data-baseweb="input"] > div, div[data-baseweb="select"] > div,
+    div[data-baseweb="textarea"] > div { background: #202838; border: 1px solid #354154; border-radius: 10px; }
+    .stTextInput input, .stTextArea textarea, .stNumberInput input { color: var(--cs-text); }
+    div[data-baseweb="input"] > div:focus-within, div[data-baseweb="select"] > div:focus-within,
+    div[data-baseweb="textarea"] > div:focus-within { border-color: var(--cs-accent); box-shadow: 0 0 0 1px var(--cs-accent); }
+    .stButton > button, .stDownloadButton > button, [data-testid="stFormSubmitButton"] > button {
+        min-height: 2.8rem; border-radius: 10px; font-weight: 650; transition: all .16s ease;
+    }
+    .stButton > button[kind="primary"], [data-testid="stFormSubmitButton"] > button[kind="primary"] {
+        background: linear-gradient(110deg, #d94f68, #e76e70); border: 0; color: white;
+        box-shadow: 0 7px 18px rgba(217,79,104,.18);
+    }
+    .stButton > button[kind="primary"]:hover, [data-testid="stFormSubmitButton"] > button[kind="primary"]:hover {
+        transform: translateY(-1px); box-shadow: 0 10px 24px rgba(217,79,104,.27);
+    }
+    .stDownloadButton > button { background: #202a39; border: 1px solid #3b4a60; }
+    [data-testid="stExpander"] { border: 1px solid var(--cs-line); border-radius: 12px; background: rgba(255,255,255,.018); }
+    [data-testid="stAudio"] { border-radius: 12px; }
+    [data-testid="stMetric"] { background: linear-gradient(145deg, #1b2330, #171d28); border: 1px solid var(--cs-line); border-radius: 13px; padding: .85rem 1rem; }
+    [data-testid="stMetricLabel"] { color: var(--cs-muted); }
+    [data-testid="stMetricValue"] { font-weight: 750; }
+    [data-testid="stProgress"] > div > div { background: linear-gradient(90deg, var(--cs-accent), var(--cs-accent-2)); }
+    div[data-testid="stDataFrame"] { border: 1px solid var(--cs-line); border-radius: 10px; overflow: hidden; }
+    hr { border-color: var(--cs-line); }
+
+    /* Pipeline dashboard components */
+    .cs-eyebrow { color: #f08a9a; text-transform: uppercase; letter-spacing: .16em; font-size: .70rem; font-weight: 750; margin-bottom: .55rem; }
+    .cs-hero { position: relative; overflow: hidden; padding: 1.65rem 1.8rem; border: 1px solid rgba(183,194,216,.17); border-radius: 20px;
+        background: linear-gradient(115deg, rgba(39,48,68,.98), rgba(26,32,47,.96) 58%, rgba(58,38,55,.92)); margin: .1rem 0 1.4rem; }
+    .cs-hero:after { content: ''; position: absolute; width: 290px; height: 290px; right: -80px; top: -145px; border-radius: 50%; background: radial-gradient(circle, rgba(225,91,112,.25), transparent 68%); }
+    .cs-hero h1 { font-size: 2.15rem !important; margin: 0 0 .4rem 0; line-height: 1.12; }
+    .cs-hero p { color: #b7c1d1; max-width: 760px; margin: 0; font-size: .96rem; }
+    .cs-hero-meta { display: flex; gap: .55rem; flex-wrap: wrap; margin-top: 1.05rem; }
+    .cs-chip { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid rgba(190,203,225,.2); background: rgba(255,255,255,.055); color: #d8e0ec; padding: .35rem .65rem; border-radius: 999px; font-size: .74rem; }
+    .cs-section-head { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin: 1.35rem 0 .75rem; }
+    .cs-section-head h3 { margin:0; font-size:1.08rem; font-weight:720; }
+    .cs-section-head span { color:var(--cs-muted); font-size:.78rem; }
+    .cs-stepper { display:grid; grid-template-columns: repeat(6, minmax(0,1fr)); gap:.55rem; margin:.2rem 0 1.45rem; }
+    .cs-step { min-width:0; position:relative; padding:.8rem .7rem .75rem; border:1px solid var(--cs-line); border-radius:12px; background:linear-gradient(145deg, #1b2330, #171d28); }
+    .cs-step-top { display:flex; align-items:center; gap:.48rem; margin-bottom:.48rem; }
+    .cs-step-num { width:1.55rem; height:1.55rem; display:grid; place-items:center; border-radius:8px; background:rgba(225,91,112,.14); color:#ff9aaa; font-size:.68rem; font-weight:800; }
+    .cs-step-name { color:#e8edf5; font-weight:700; font-size:.77rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .cs-step-desc { color:#94a1b4; font-size:.68rem; line-height:1.4; min-height:2.1em; }
+    .cs-step-bar { height:3px; border-radius:4px; margin-top:.65rem; background:linear-gradient(90deg, var(--cs-accent), rgba(225,91,112,.13)); }
+    .cs-panel-title { display:flex; align-items:center; gap:.65rem; margin:0 0 .25rem; color:#eef2f8; font-size:1.08rem; font-weight:730; }
+    .cs-panel-sub { color:var(--cs-muted); font-size:.8rem; margin:0 0 1.1rem; }
+    .cs-icon { display:inline-grid; place-items:center; width:2rem; height:2rem; border-radius:9px; background:rgba(225,91,112,.14); color:#ff9aaa; font-size:1rem; }
+    .cs-info-panel { padding:1rem 1.05rem; border:1px solid var(--cs-line); border-radius:14px; background:linear-gradient(145deg, rgba(31,41,57,.92), rgba(23,29,41,.95)); margin-bottom:.8rem; }
+    .cs-info-title { color:#e8edf5; font-size:.84rem; font-weight:720; margin-bottom:.3rem; }
+    .cs-info-copy { color:#9ba8bb; font-size:.76rem; line-height:1.55; }
+    .cs-info-kicker { color:#f08a9a; font-size:.66rem; font-weight:800; text-transform:uppercase; letter-spacing:.13em; margin-bottom:.45rem; }
+    .cs-result-banner { border:1px solid rgba(86,197,181,.28); background:linear-gradient(110deg, rgba(31,100,91,.18), rgba(28,40,53,.85)); padding:1rem 1.15rem; border-radius:14px; margin:.8rem 0 1rem; }
+    .cs-result-banner strong { color:#8ee0d1; }
+    .rtl { direction:rtl; text-align:right; font-size:1.18rem; line-height:1.95; padding:.9rem 1rem; border:1px solid var(--cs-line); border-radius:10px; white-space:pre-wrap; background:rgba(255,255,255,.035); }
+    textarea { direction:rtl; text-align:right; font-size:1.12rem; line-height:1.8; }
+    @media (max-width: 1100px) { .cs-stepper { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+    @media (max-width: 700px) { .block-container { padding-top:1rem; } .cs-hero { padding:1.2rem; } .cs-hero h1 { font-size:1.65rem !important; } .cs-stepper { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+    </style>""",
+    unsafe_allow_html=True,
+)
+
+
+def _videos():
+    return rs.list_videos(META)
+
+
+def _triage_reasons(clip):
+    reasons = clip.get("triage_reasons") or []
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    return [str(reason) for reason in reasons if reason]
+
+
+def _reason_badges(reasons):
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    badges = "".join(
+        "<span style='display:inline-block;margin:.12rem .2rem .12rem 0;"
+        "padding:.2rem .5rem;border:1px solid rgba(225,91,112,.35);"
+        "border-radius:999px;background:rgba(225,91,112,.1);color:#ffb3bf;font-size:.76rem'>"
+        f"{html.escape(str(reason).replace('_', ' '))}</span>"
+        for reason in (reasons or [])
+    )
+    return badges or "<span style='color:#9ba8bb'>No specific flags</span>"
+
+
+def _reset_review_position():
+    st.session_state["review_pos"] = 0
+
+
+def _audio_bytes(path: Path, start: float = None, end: float = None):
+    # Seek into the source WAV so reviewing one short cut never loads a
+    # multi-hour recording into memory.
+    with sf.SoundFile(str(path), mode="r") as source:
+        sr = source.samplerate
+        left = max(0, int((start or 0.0) * sr))
+        right = source.frames if end is None else min(source.frames, int(end * sr))
+        source.seek(left)
+        audio = source.read(max(0, right - left), dtype="float32", always_2d=False)
+    if not len(audio):
+        return None
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, sr, format="WAV", subtype="PCM_16")
+    return buffer.getvalue()
+
+
+def _audio_player(payload: bytes, playback_rate: float):
+    """Render an accessible audio player with a playback-speed selector."""
+    encoded = base64.b64encode(payload).decode("ascii")
+    rates = (0.75, 1.0, 1.25, 1.5, 2.0)
+    selected_rate = playback_rate if playback_rate in rates else 1.0
+    options = "".join(
+        f'<option value="{rate}" {"selected" if rate == selected_rate else ""}>'
+        f'{rate:g}×</option>'
+        for rate in rates
+    )
+    components.html(
+        f"""<div style="font:14px system-ui;color:#edf1f7;background:#171c27;
+                    border:1px solid #354154;border-radius:10px;padding:8px">
+          <audio id="clip-audio" controls preload="metadata" style="width:100%">
+            <source src="data:audio/wav;base64,{encoded}" type="audio/wav">
+          </audio>
+          <label for="speed" style="display:flex;align-items:center;gap:8px;margin-top:4px">
+            Playback speed
+            <select id="speed" aria-label="Playback speed" style="padding:4px 8px">
+              {options}
+            </select>
+          </label>
+        </div>
+        <script>
+          const player = document.getElementById("clip-audio");
+          const speed = document.getElementById("speed");
+          player.playbackRate = Number(speed.value);
+          speed.addEventListener("change", () => player.playbackRate = Number(speed.value));
+          player.tabIndex = 0;
+          player.addEventListener("keydown", event => {{
+            if (event.code === "Space") {{
+              event.preventDefault();
+              if (player.paused) player.play(); else player.pause();
+            }}
+          }});
+        </script>""",
+        height=116,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _waveform_envelope(path_str: str, modified_ns: int, points: int):
+    with sf.SoundFile(path_str) as source:
+        sample_rate = source.samplerate
+        frame_count = len(source)
+        frames_per_bin = max(1, math.ceil(frame_count / points))
+        amplitudes = []
+        times = []
+        for bin_start in range(0, frame_count, frames_per_bin):
+            chunk = source.read(frames_per_bin, dtype="float32", always_2d=True)
+            if not len(chunk):
+                break
+            amplitudes.append(float(np.max(np.abs(chunk))))
+            times.append((bin_start + len(chunk) / 2) / sample_rate)
+
+    return times, amplitudes, frame_count / sample_rate
+
+
+def _timeline_figure(path: Path, start: float, end: float, points: int = 1400):
+    """Draw a downsampled full-recording waveform with the current clip highlighted."""
+    times, amplitudes, duration = _waveform_envelope(
+        str(path), path.stat().st_mtime_ns, points
+    )
+    if not amplitudes:
+        return None
+    figure, axis = plt.subplots(figsize=(12, 1.8))
+    axis.fill_between(times, amplitudes, [-value for value in amplitudes], color="#56c5b5", alpha=.72)
+    axis.axvspan(start, end, color="#e15b70", alpha=.34, label="Current segment")
+    axis.set_xlim(0, duration)
+    axis.set_xlabel("Recording time (seconds)")
+    axis.set_ylabel("Amplitude")
+    axis.grid(alpha=.16)
+    axis.legend(loc="upper right", frameon=False)
+    figure.tight_layout()
+    return figure
+
+
+def _wada_snr(path: Path, start: float, end: float):
+    """Estimate WADA SNR for a short source-audio span without writing a WAV."""
+    with sf.SoundFile(str(path), mode="r") as source:
+        sr = source.samplerate
+        left = max(0, int(start * sr))
+        right = min(source.frames, int(end * sr))
+        source.seek(left)
+        samples = source.read(max(0, right - left), dtype="float64", always_2d=False)
+    value = estimate_wada_snr(samples)
+    return None if value is None else round(float(value), 2)
+
+
+def _save_reviewed_audio(video_id: str, segment_id: str, source_path: Path, start: float, end: float):
+    """Write a corrected segment copy without changing the original WAV."""
+    with sf.SoundFile(str(source_path), mode="r") as source:
+        sr = source.samplerate
+        first = max(0, int(start * sr))
+        last = min(source.frames, int(end * sr))
+        if last <= first:
+            raise ValueError("The corrected segment contains no audio frames.")
+        source.seek(first)
+        samples = source.read(last - first, dtype="float32", always_2d=False)
+    destination = PROJECT_ROOT / "data" / "reviewed_segments" / video_id / f"{segment_id}.wav"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(destination), samples, sr, subtype="PCM_16")
+    return destination.relative_to(PROJECT_ROOT).as_posix()
+
+
+def _region_spectrogram(path: Path, regions, start: float, duration: float = 10.0):
+    """Draw one short spectrogram with the saved region labels overlaid."""
+    with sf.SoundFile(str(path), mode="r") as source:
+        sr = source.samplerate
+        first = max(0, int(start * sr))
+        source.seek(first)
+        audio = source.read(int(duration * sr), dtype="float32", always_2d=False)
+    if len(audio) < 32:
+        return None
+    nperseg = min(1024, len(audio))
+    frequencies, times, power = spectrogram(audio, fs=sr, nperseg=nperseg)
+    db = 10 * np.log10(np.maximum(power, 1e-12))
+    figure, axis = plt.subplots(figsize=(12, 4))
+    axis.pcolormesh(times + start, frequencies, db, shading="auto", cmap="magma")
+    colors = {"speech": "#22c55e", "silence": "#94a3b8", "music": "#a78bfa", "mixed": "#f59e0b"}
+    finish = start + len(audio) / sr
+    for region in regions:
+        left = max(start, float(region.get("start_sec", 0)))
+        right = min(finish, float(region.get("end_sec", 0)))
+        if left >= right:
+            continue
+        label = str(region.get("label", "mixed"))
+        axis.axvspan(left, right, color=colors.get(label, "#38bdf8"), alpha=0.15)
+        axis.text((left + right) / 2, sr / 2, label, color="white", ha="center", va="top", fontsize=8)
+    axis.set_ylim(0, min(8000, sr / 2))
+    axis.set_xlabel("Time in recording (seconds)")
+    axis.set_ylabel("Frequency (Hz)")
+    axis.set_title("Spectrogram with classified region spans")
+    figure.tight_layout()
+    return figure
+
+
+def _source_wav(video_id: str):
+    metadata_path = META / f"{video_id}.json"
+    if not metadata_path.exists():
+        return None
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        relative = metadata.get("audio_properties", {}).get("processed_file")
+        path = PROJECT_ROOT / relative if relative else None
+        return path if path and path.is_file() else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _render_pipeline():
+    """Pipeline dashboard UI. Processing remains delegated to run_pipeline()."""
+    # Hero / product identity
+    st.markdown(
+        """<section class="cs-hero">
+          <div class="cs-eyebrow">CORPUS STUDIO  /  PROCESSING WORKSPACE</div>
+          <h1>Build your labelled speech corpus</h1>
+          <p>Transform a recording into structured, review-ready speech data. Configure the source, choose transcription settings, and run the complete processing workflow.</p>
+          <div class="cs-hero-meta">
+            <span class="cs-chip">✦ Arabic + English</span>
+            <span class="cs-chip">◉ Dual-ASR processing</span>
+            <span class="cs-chip">⌁ Human review ready</span>
+          </div>
+        </section>""",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        """<div class="cs-section-head"><h3>Processing workflow</h3><span>Six stages · one integrated run</span></div>
+        <div class="cs-stepper">
+          <div class="cs-step"><div class="cs-step-top"><span class="cs-step-num">01</span><span class="cs-step-name">Ingest</span></div><div class="cs-step-desc">Source media and metadata</div><div class="cs-step-bar"></div></div>
+          <div class="cs-step"><div class="cs-step-top"><span class="cs-step-num">02</span><span class="cs-step-name">Prepare</span></div><div class="cs-step-desc">Extract and prepare audio</div><div class="cs-step-bar"></div></div>
+          <div class="cs-step"><div class="cs-step-top"><span class="cs-step-num">03</span><span class="cs-step-name">Classify</span></div><div class="cs-step-desc">Speech, music and mixed regions</div><div class="cs-step-bar"></div></div>
+          <div class="cs-step"><div class="cs-step-top"><span class="cs-step-num">04</span><span class="cs-step-name">Segment + SNR</span></div><div class="cs-step-desc">Speech clips and audio quality</div><div class="cs-step-bar"></div></div>
+          <div class="cs-step"><div class="cs-step-top"><span class="cs-step-num">05</span><span class="cs-step-name">Transcribe</span></div><div class="cs-step-desc">Two ASR systems</div><div class="cs-step-bar"></div></div>
+          <div class="cs-step"><div class="cs-step-top"><span class="cs-step-num">06</span><span class="cs-step-name">Normalize + triage</span></div><div class="cs-step-desc">Normalize and flag disagreements</div><div class="cs-step-bar"></div></div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        '<div class="cs-section-head"><h3>Configure a new recording</h3><span>Source settings and run options</span></div>',
+        unsafe_allow_html=True,
+    )
+
+    left, right = st.columns([1.85, 1], gap="large")
+    with left:
+        with st.container(border=True):
+            st.markdown('<div class="cs-panel-title"><span class="cs-icon">↗</span> Source recording</div><p class="cs-panel-sub">Choose the media you want to turn into a labelled corpus.</p>', unsafe_allow_html=True)
+            with st.form("pipeline_form", clear_on_submit=False):
+                source = st.text_input(
+                    "Video URL or local media path",
+                    placeholder="https://youtube.com/watch?v=…  or  C:\\Data\\recording.mp4",
+                    help="Paste a supported video URL or the full path to a local audio/video file.",
+                )
+                notes = st.text_area(
+                    "Provenance, permissions and context",
+                    placeholder="Licence / permission, speaker context, dialect, recording conditions…",
+                    height=100,
+                    help="These notes are saved with the recording metadata.",
+                )
+                st.divider()
+                st.markdown('<div class="cs-panel-title"><span class="cs-icon">⌁</span> Segment duration</div><p class="cs-panel-sub">Choose the preferred minimum and maximum length for each speech clip.</p>', unsafe_allow_html=True)
+                segment_duration_unit = st.selectbox(
+                    "Duration unit",
+                    ["Seconds", "Minutes"],
+                    key="segment_duration_unit",
+                )
+                is_minutes = segment_duration_unit == "Minutes"
+                duration_scale = 60.0 if is_minutes else 1.0
+                duration_step = 0.1 if is_minutes else 1.0
+                min_default, max_default = (0.1, 0.25) if is_minutes else (5.0, 15.0)
+                unit_label = segment_duration_unit.lower()
+                duration_cols = st.columns(2)
+                with duration_cols[0]:
+                    segment_min_duration = st.number_input(
+                        f"Minimum preferred length ({unit_label})",
+                        min_value=0.01,
+                        value=min_default,
+                        step=duration_step,
+                        key=f"segment_min_duration_{unit_label}",
+                        help="Enter any positive duration. The selected unit is converted automatically.",
+                    )
+                with duration_cols[1]:
+                    segment_max_duration = st.number_input(
+                        f"Maximum preferred length ({unit_label})",
+                        min_value=0.02,
+                        value=max_default,
+                        step=duration_step,
+                        key=f"segment_max_duration_{unit_label}",
+                        help="No preset upper limit. The selected unit is converted automatically.",
+                    )
+                segment_min_duration_sec = segment_min_duration * duration_scale
+                segment_max_duration_sec = segment_max_duration * duration_scale
+                st.caption(
+                    f"Values are entered in {unit_label}; the maximum must be greater than the minimum."
+                )
+                st.caption(
+                    "Cuts prefer pauses and can use word boundaries from the existing Whisper model. "
+                    "You can still merge segments later in the review workspace."
+                )
+                st.divider()
+                st.markdown('<div class="cs-panel-title"><span class="cs-icon">⚙</span> Transcription settings</div><p class="cs-panel-sub">Control language handling and how many segments are sent to the ASR systems.</p>', unsafe_allow_html=True)
+                setting_cols = st.columns(2)
+                with setting_cols[0]:
+                    language_choice = st.selectbox(
+                        "Speech language",
+                        [
+                            "Auto-detect Arabic/English",
+                            "Arabic (including Arabic-English mix)",
+                            "English",
+                        ],
+                        help=(
+                            "Auto mode detects each segment with Whisper, then selects "
+                            "Arabic or English for Cohere. Mixed Arabic-English speech "
+                            "can use the Arabic option."
+                        ),
+                    )
+                with setting_cols[1]:
+                    choice = st.radio(
+                        "Transcription scope",
+                        ["Transcribe every segment", "Transcribe the first N segments"],
+                        help="Limiting transcription is useful for a quick pipeline test.",
+                    )
+                run_gemma_asr = st.checkbox(
+                    "Also run optional Gemma 4 audio transcription",
+                    value=False,
+                    help=(
+                        "Requires llama.cpp with audio support and its llama-cli on PATH. "
+                        "The first run downloads the Gemma 4 QAT GGUF model."
+                    ),
+                )
+                gemini_ready, gemini_status = asr_transcriber.gemini_setup_status()
+                run_gemini_asr = st.checkbox(
+                    "Also run Gemini audio transcription (comparison)",
+                    value=False,
+                    disabled=not gemini_ready,
+                    help=(
+                        "Sends each selected segment's audio to Gemini and stores its "
+                        "transcript separately. Configure GEMINI_API_KEY and install "
+                        "requirements-cloud-asr.txt."
+                    ),
+                )
+                st.caption(f"Gemini setup: {gemini_status}")
+                jais_ready, jais_status = asr_transcriber.jais_asr_setup_status()
+                run_jais_asr = st.checkbox(
+                    "Also run local Jais-ASR comparison (Egyptian Arabic)",
+                    value=False,
+                    disabled=not jais_ready,
+                    help=(
+                        "Runs Jais-ASR locally through its compatible llama.cpp server. "
+                        "The IFM-patched Jais-ASR server must be running on localhost."
+                    ),
+                )
+                st.caption(f"Jais-ASR setup: {jais_status}")
+                cloud_asr_limit = 20
+                if run_gemini_asr or run_jais_asr:
+                    cloud_asr_limit = st.number_input(
+                        "Maximum segments per optional comparison model",
+                        min_value=1,
+                        max_value=10000,
+                        value=20,
+                        step=1,
+                        help=(
+                            "Limits the number of extra model comparisons in this run."
+                        ),
+                    )
+                run_diarization = st.checkbox(
+                    "Identify speakers and transcribe each speaker turn",
+                    value=False,
+                    help=(
+                        "Runs pyannote on the full recording, then faster-whisper on each "
+                        "speaker turn. Install requirements-diarization.txt in its optional "
+                        "environment, set DIARIZATION_PYTHON to that environment's python.exe, "
+                        "and set HF_TOKEN after accepting the model conditions."
+                    ),
+                )
+                limit = None
+                if choice == "Transcribe the first N segments":
+                    limit = st.number_input(
+                        "Maximum segments to transcribe",
+                        min_value=1,
+                        max_value=10000,
+                        value=10,
+                        step=1,
+                        help="Only the first N exported segments are sent to the ASR systems.",
+                    )
+                transcription_language = {
+                    "Auto-detect Arabic/English": "auto",
+                    "Arabic (including Arabic-English mix)": "ar",
+                    "English": "en",
+                }[language_choice]
+                st.divider()
+                submitted = st.form_submit_button(
+                    "▶  Run complete pipeline", type="primary", use_container_width=True
+                )
+            preview_source = Path(source.strip().strip('"')).expanduser() if source.strip() else None
+            if preview_source and preview_source.is_file():
+                try:
+                    preview_duration = float(sf.info(str(preview_source)).duration)
+                    shortest_count = max(1, math.ceil(preview_duration / segment_max_duration_sec))
+                    longest_count = max(1, math.ceil(preview_duration / segment_min_duration_sec))
+                    st.caption(
+                        f"Rough clip-count estimate: {shortest_count:,}–{longest_count:,} "
+                        "if the entire file were speech. Actual counts depend on classified speech and safe boundaries."
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+    with right:
+        with st.container(border=True):
+            st.markdown('<div class="cs-panel-title"><span class="cs-icon">◎</span> Run overview</div><p class="cs-panel-sub">What happens when you start processing.</p>', unsafe_allow_html=True)
+            st.markdown('<div class="cs-info-panel"><div class="cs-info-kicker">Included in this run</div><div class="cs-info-title">End-to-end corpus preparation</div><div class="cs-info-copy">Ingestion · audio preparation · region classification · segmentation · WADA SNR · Whisper + Cohere ASR · optional Gemma, Gemini, and local Jais-ASR comparisons · normalization · triage</div></div>', unsafe_allow_html=True)
+            st.markdown('<div class="cs-info-panel"><div class="cs-info-kicker">Language support</div><div class="cs-info-title">Arabic and English speech</div><div class="cs-info-copy">Automatic language handling or an explicit Arabic / English selection. Mixed Arabic-English speech can use the Arabic setting.</div></div>', unsafe_allow_html=True)
+            st.markdown('<div class="cs-info-panel"><div class="cs-info-kicker">Quality and review</div><div class="cs-info-title">Human-in-the-loop workflow</div><div class="cs-info-copy">Model disagreements are retained for review. You can inspect segments, compare transcripts, make corrections and export the review CSV.</div></div>', unsafe_allow_html=True)
+            st.caption("Tip: use a small transcription limit first to validate a new source before processing every segment.")
+
+    if submitted:
+        if segment_max_duration_sec <= segment_min_duration_sec:
+            st.error("Maximum preferred segment length must be greater than the minimum.")
+            return
+        if not source.strip():
+            st.error("Enter a video URL or local audio/video path before starting.")
+            return
+
+        st.markdown('<div class="cs-section-head"><h3>Pipeline execution</h3><span>Live output from the processing pipeline</span></div>', unsafe_allow_html=True)
+        with st.status("Running the corpus pipeline…", expanded=True) as status:
+            progress_indicator = st.progress(0.0)
+            progress_label = st.empty()
+            run_started = time.monotonic()
+
+            def show_pipeline_progress(message):
+                status.write(message)
+                stage_match = re.search(r"Stage\s+(\d+)(?:/(\d+))?", message, re.IGNORECASE)
+                if stage_match:
+                    stage_number = int(stage_match.group(1))
+                    stage_total = int(stage_match.group(2) or 9)
+                    fraction = stage_number / 9 if stage_total == 9 else 0.10
+                    progress_indicator.progress(min(0.98, fraction))
+                elapsed = int(time.monotonic() - run_started)
+                progress_label.caption(f"{message} · Elapsed {elapsed // 60}m {elapsed % 60:02d}s")
+
+            try:
+                result = run_pipeline(
+                    url=source.strip(),
+                    notes=notes.strip() or None,
+                    max_segments=None,
+                    run_snr=True,
+                    run_transcription=True,
+                    transcription_limit=int(limit) if limit is not None else None,
+                    transcription_language=transcription_language,
+                    run_gemma_asr=run_gemma_asr,
+                    run_gemini_asr=run_gemini_asr,
+                    run_jais_asr=run_jais_asr,
+                    cloud_asr_limit=int(cloud_asr_limit),
+                    run_diarization=run_diarization,
+                    segment_min_duration_sec=float(segment_min_duration_sec),
+                    segment_max_duration_sec=float(segment_max_duration_sec),
+                    progress_callback=show_pipeline_progress,
+                )
+                video_id = result["metadata"]["video_id"]
+                title = result["metadata"].get("title") or video_id
+                regions_count = len(result["regions"])
+                segments_count = len(result["segments"])
+                selected_count = (
+                    min(segments_count, int(limit)) if limit is not None else segments_count
+                )
+                status.update(label="Pipeline completed successfully", state="complete")
+                progress_indicator.progress(1.0)
+
+                st.session_state["active_video"] = video_id
+                st.session_state["last_pipeline_result"] = {
+                    "video_id": video_id,
+                    "title": title,
+                    "regions": regions_count,
+                    "segments": segments_count,
+                    "selected": selected_count,
+                    "segment_min": segment_min_duration_sec,
+                    "segment_max": segment_max_duration_sec,
+                    "segment_min_display": segment_min_duration,
+                    "segment_max_display": segment_max_duration,
+                    "segment_unit": unit_label,
+                }
+
+                st.markdown(
+                    f'<div class="cs-result-banner"><strong>✓ Processing complete</strong><br><span style="color:#b8c8d1;font-size:.86rem">{html.escape(str(title))} · Recording ID: {html.escape(str(video_id))}</span></div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption(
+                    f"Preferred segment range: {segment_min_duration:g}–"
+                    f"{segment_max_duration:g} {unit_label}. Clips can exceed the "
+                    "maximum when neither a suitable pause nor a usable word boundary is found."
+                )
+                metric_cols = st.columns(4)
+                metric_cols[0].metric("Classified regions", f"{regions_count:,}")
+                metric_cols[1].metric("Exported segments", f"{segments_count:,}")
+                metric_cols[2].metric("Selected for ASR", f"{selected_count:,}")
+                metric_cols[3].metric(
+                    "Not sent to ASR", f"{max(0, segments_count - selected_count):,}"
+                )
+
+                with st.expander("Segmentation preview and boundary checks"):
+                    segment_preview = pd.DataFrame([
+                        {
+                            "Segment": item.get("segment_id"),
+                            "Duration (s)": item.get("duration_sec"),
+                            "Boundary method": item.get("boundary_method"),
+                            "Boundary status": item.get("boundary_check"),
+                        }
+                        for item in result.get("segments", [])
+                    ])
+                    if segment_preview.empty:
+                        st.info("No segment boundaries were produced.")
+                    else:
+                        duration_summary = segment_preview["Duration (s)"].dropna()
+                        summary_cols = st.columns(3)
+                        summary_cols[0].metric("Median clip", f"{duration_summary.median():.1f}s")
+                        summary_cols[1].metric("Shortest clip", f"{duration_summary.min():.1f}s")
+                        summary_cols[2].metric("Longest clip", f"{duration_summary.max():.1f}s")
+                        boundary_filter = st.selectbox(
+                            "Boundary check", ["All", "Flagged for review", "Automatically checked"],
+                            key=f"boundary_filter_{video_id}",
+                        )
+                        if boundary_filter == "Flagged for review":
+                            segment_preview = segment_preview[
+                                segment_preview["Boundary status"] == "flagged_manual_review"
+                            ]
+                        elif boundary_filter == "Automatically checked":
+                            segment_preview = segment_preview[
+                                segment_preview["Boundary status"] == "auto_verified"
+                            ]
+                        st.dataframe(segment_preview, hide_index=True, use_container_width=True)
+
+                if segments_count:
+                    csv_path = rs.ensure_csv(video_id, META)
+                    result_cols = st.columns([1.4, 1])
+                    with result_cols[0]:
+                        st.markdown("**Your review dataset is ready**")
+                        st.caption(f"CSV file: `{csv_path.name}`")
+                    with result_cols[1]:
+                        st.download_button(
+                            "↓  Download review CSV",
+                            data=csv_path.read_bytes(),
+                            file_name=csv_path.name,
+                            mime="text/csv",
+                            key=f"pipeline_download_{video_id}",
+                            use_container_width=True,
+                        )
+                    if st.button(
+                        "Open review workspace  →",
+                        type="primary",
+                        key=f"open_review_{video_id}",
+                    ):
+                        st.session_state["workspace_page"] = "Review and export"
+                        st.rerun()
+                else:
+                    st.warning(
+                        "The source was processed, but no speech segments were exported. "
+                        "Transcription and the review CSV were skipped. Check the "
+                        "classified regions and speech-detection settings before rerunning."
+                    )
+
+                with st.expander("Technical run summary"):
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {"Pipeline output": "Classified regions", "Count": regions_count},
+                                {"Pipeline output": "Exported segments", "Count": segments_count},
+                                {"Pipeline output": "Segments selected for ASR", "Count": selected_count},
+                            ]
+                        ),
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+            except Exception as exc:  # Preserve visible pipeline failure reporting.
+                status.update(label="Pipeline stopped with an error", state="error")
+                st.error("The pipeline could not complete. Review the error details below.")
+                st.exception(exc)
+
+    # Keep the latest successful run visible after Streamlit reruns.
+    previous = st.session_state.get("last_pipeline_result")
+    if previous and not submitted:
+        st.markdown('<div class="cs-section-head"><h3>Latest completed run</h3><span>Most recent successful processing job</span></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="cs-result-banner"><strong>✓ Last run available</strong><br><span style="color:#b8c8d1;font-size:.86rem">{html.escape(str(previous["title"]))} · {html.escape(str(previous["video_id"]))}</span></div>',
+            unsafe_allow_html=True,
+        )
+        if "segment_min" in previous and "segment_max" in previous:
+            display_min = previous.get("segment_min_display", previous["segment_min"])
+            display_max = previous.get("segment_max_display", previous["segment_max"])
+            display_unit = previous.get("segment_unit", "seconds")
+            st.caption(f"Preferred segment range: {display_min:g}–{display_max:g} {display_unit}.")
+        cols = st.columns(3)
+        cols[0].metric("Classified regions", f"{previous['regions']:,}")
+        cols[1].metric("Exported segments", f"{previous['segments']:,}")
+        cols[2].metric("Selected for ASR", f"{previous['selected']:,}")
+
+
+def _render_review():
+    videos = _videos()
+    st.title("Review transcripts and segments")
+    st.caption(
+        "Listen to the audio, compare model outputs, review speaker turns, edit the final "
+        "annotation, and save each decision to the per-video CSV."
+    )
+    if not videos:
+        st.info("No transcript records yet. Run the pipeline first.")
+        return
+
+    with st.sidebar:
+        st.subheader("Review settings")
+        video_id = st.selectbox(
+            "Recording", videos,
+            index=videos.index(st.session_state["active_video"])
+            if st.session_state.get("active_video") in videos else 0,
+            key="review_video",
+            on_change=_reset_review_position,
+        )
+        reviewer = st.text_input(
+            "Your name (saved with changes)", key="reviewer_name"
+        ).strip()
+        shown_triage = st.multiselect(
+            "Triage groups", TRIAGE_LABELS,
+            default=["difficult", "human_choice", "review_needed"],
+            key="review_triage",
+            on_change=_reset_review_position,
+        )
+        show_status = st.radio(
+            "Review queue", ["Pending only", "All segments"],
+            key="review_status",
+            on_change=_reset_review_position,
+        )
+        order = st.selectbox(
+            "Order", ["Hardest first", "Recording order", "Random spot-check"],
+            key="review_order",
+        )
+        review_search = st.text_input(
+            "Find a segment or transcript", key="review_search",
+            on_change=_reset_review_position,
+            placeholder="Segment ID or text",
+        ).strip().casefold()
+
+    try:
+        clips = rs.load_clips(video_id, META, PROJECT_ROOT)
+    except (OSError, ValueError, KeyError) as exc:
+        st.error(f"Could not load this recording: {exc}")
+        return
+
+    decisions = rs.latest_decisions(clips)
+    counts = rs.progress(clips, decisions)
+    order_key = {
+        "Hardest first": "priority",
+        "Recording order": "recording",
+        "Random spot-check": "random",
+    }[order]
+    queue = rs.build_queue(
+        clips,
+        decisions,
+        labels=shown_triage or None,
+        statuses=("pending",) if show_status == "Pending only" else None,
+        order=order_key,
+        seed=1,
+    )
+    reason_values = {reason for item in clips for reason in _triage_reasons(item)}
+    selected_reasons = st.multiselect(
+        "Filter by review reason",
+        sorted(reason_values),
+        key=f"review_reasons_{video_id}",
+        on_change=_reset_review_position,
+        placeholder="Show all reasons",
+    )
+    if selected_reasons:
+        selected_reason_set = set(selected_reasons)
+        queue = [
+            item for item in queue
+            if selected_reason_set.intersection(_triage_reasons(item))
+        ]
+    if review_search:
+        queue = [
+            item for item in queue
+            if review_search in " ".join(str(item.get(field) or "") for field in (
+                "segment_id", "final_transcript", "asr_a_text", "asr_b_text",
+                "asr_c_text", "asr_d_text", "asr_e_text", "asr_f_text"
+            )).casefold()
+        ]
+
+    reviewed = counts["total"] - counts["pending"]
+    st.progress(reviewed / counts["total"] if counts["total"] else 0.0)
+    progress_cols = st.columns(5)
+    progress_cols[0].metric("Reviewed", f"{reviewed}/{counts['total']}")
+    progress_cols[1].metric("Accepted", counts["accepted"])
+    progress_cols[2].metric("Corrected", counts["corrected"])
+    progress_cols[3].metric("Rejected", counts["rejected"])
+    progress_cols[4].metric("Pending", counts["pending"])
+    notice = st.session_state.pop("review_notice", None)
+    if notice:
+        st.success(notice)
+
+    reviewed_transcripts = [
+        {"segment_id": item["segment_id"], "text": rs.clean_text(item.get("final_transcript")) or ""}
+        for item in clips
+        if item.get("review_status") in ("accepted", "corrected")
+        and item.get("human_reviewed_by")
+        and rs.clean_text(item.get("final_transcript"))
+    ]
+    reviewed_clip_by_id = {
+        item["segment_id"]: item for item in clips
+        if item.get("review_status") in ("accepted", "corrected")
+        and item.get("human_reviewed_by")
+        and rs.clean_text(item.get("final_transcript"))
+    }
+    with st.expander("Optional: map a reviewed final transcript to MSA"):
+        reviewed_ids = list(reviewed_clip_by_id)
+        selected_reviewed_id = st.selectbox(
+            "Reviewed segment",
+            reviewed_ids,
+            key=f"msa_segment_{video_id}",
+            format_func=lambda segment_id: (
+                f"{segment_id} · {reviewed_clip_by_id[segment_id].get('start', '')}–"
+                f"{reviewed_clip_by_id[segment_id].get('end', '')}s"
+            ),
+            disabled=not reviewed_ids,
+            placeholder="No human-reviewed final transcripts yet",
+        )
+        if selected_reviewed_id:
+            selected_reviewed = reviewed_clip_by_id[selected_reviewed_id]
+            selected_final = rs.clean_text(selected_reviewed.get("final_transcript")) or ""
+            st.markdown(f"**Reviewed final transcript:** {html.escape(selected_final)}")
+            if selected_reviewed.get("gemma_msa_text"):
+                st.markdown(f"**Saved MSA suggestion:** {html.escape(selected_reviewed['gemma_msa_text'])}")
+                if selected_reviewed.get("gemma_msa_model"):
+                    st.caption(f"Model: {html.escape(selected_reviewed['gemma_msa_model'])}")
+            if st.button(
+                "Generate MSA equivalent",
+                key=f"generate_msa_{video_id}_{selected_reviewed_id}",
+            ):
+                processor = model = None
+                assistant = None
+                try:
+                    from src import arabic_assistant as assistant
+                    with st.spinner("Loading Gemma 4 and mapping this transcript to MSA…"):
+                        processor, model, model_id = assistant.load_model()
+                        msa_text = assistant.rewrite_to_msa(
+                            processor, model, selected_final
+                        )
+                    rs.save_msa_mapping(
+                        video_id, selected_reviewed_id, msa_text, model_id, META
+                    )
+                    st.session_state["review_notice"] = (
+                        f"MSA suggestion saved for {selected_reviewed_id}."
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not generate the MSA suggestion: {exc}")
+                finally:
+                    if assistant is not None:
+                        assistant.unload_model(model)
+                    processor = model = None
+
+    summary_path = META / f"{video_id}_review_summary.json"
+    with st.expander("Optional: summarize human-reviewed final transcripts"):
+        st.caption(
+            f"Uses {len(reviewed_transcripts)} saved accepted/corrected final transcripts. "
+            "It does not run during transcription or MSA mapping."
+        )
+        if st.button(
+            "Generate or refresh Arabic summary",
+            key=f"generate_review_summary_{video_id}",
+            disabled=not reviewed_transcripts,
+        ):
+            processor = model = None
+            assistant = None
+            try:
+                from src import arabic_assistant as assistant
+                with st.spinner("Loading Gemma 4 and summarizing reviewed transcripts…"):
+                    processor, model, model_id = assistant.load_model()
+                    summary_text = assistant.summarize_reviewed_transcripts(
+                        reviewed_transcripts, processor, model
+                    )
+                summary_data = {
+                    "model": model_id,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "source_transcripts": reviewed_transcripts,
+                    "summary": summary_text,
+                }
+                summary_path.write_text(
+                    json.dumps(summary_data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                st.success("Arabic summary saved from the reviewed final transcripts.")
+            except Exception as exc:
+                st.error(f"Could not generate the Arabic summary: {exc}")
+            finally:
+                if assistant is not None:
+                    assistant.unload_model(model)
+                processor = model = None
+        if summary_path.exists():
+            try:
+                saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                current_snapshot = json.dumps(reviewed_transcripts, ensure_ascii=False, sort_keys=True)
+                saved_snapshot = json.dumps(
+                    saved_summary.get("source_transcripts", []), ensure_ascii=False, sort_keys=True
+                )
+                if current_snapshot != saved_snapshot:
+                    st.warning("Reviewed transcripts changed since this summary was generated. Refresh it to include the latest text.")
+                st.markdown(saved_summary.get("summary") or "No summary was generated.")
+                st.download_button(
+                    "Download reviewed-transcript summary JSON",
+                    data=summary_path.read_bytes(),
+                    file_name=summary_path.name,
+                    mime="application/json",
+                    key=f"download_review_summary_{video_id}",
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                st.warning(f"Could not load the saved summary: {exc}")
+
+    mapped_msa_rows = [
+        {
+            "Segment": item["segment_id"],
+            "Reviewed final transcript": item.get("final_transcript") or "",
+            "MSA equivalent": item.get("gemma_msa_text") or "",
+            "Model": item.get("gemma_msa_model") or "",
+        }
+        for item in clips
+        if rs.clean_text(item.get("gemma_msa_text"))
+    ]
+    with st.expander(f"Generated MSA mappings ({len(mapped_msa_rows)})"):
+        if mapped_msa_rows:
+            st.dataframe(
+                pd.DataFrame(mapped_msa_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
+            msa_csv = io.StringIO()
+            writer = csv.DictWriter(msa_csv, fieldnames=list(mapped_msa_rows[0]))
+            writer.writeheader()
+            writer.writerows(mapped_msa_rows)
+            st.download_button(
+                "Download MSA mappings CSV",
+                data=msa_csv.getvalue().encode("utf-8-sig"),
+                file_name=f"{video_id}_msa_mappings.csv",
+                mime="text/csv",
+                key=f"download_msa_mappings_{video_id}",
+            )
+        else:
+            st.info("No MSA suggestions have been generated for this recording yet.")
+
+    output_csv = rs.csv_path(video_id, META)
+    if output_csv.exists():
+        st.download_button(
+            "Download per-video CSV",
+            data=output_csv.read_bytes(),
+            file_name=output_csv.name,
+            mime="text/csv",
+            key=f"download_{video_id}",
+        )
+
+    if not queue:
+        st.success("No segments match these filters.")
+        return
+
+    pos = min(max(st.session_state.get("review_pos", 0), 0), len(queue) - 1)
+    st.session_state["review_pos"] = pos
+    clip = queue[pos]
+    sid = clip["segment_id"]
+    st.subheader(f"Segment {pos + 1} of {len(queue)} · {sid}")
+
+    start_key, end_key = f"start_{sid}", f"end_{sid}"
+    label_key, quality_key, text_key = f"label_{sid}", f"quality_{sid}", f"final_{sid}"
+    if start_key not in st.session_state:
+        st.session_state[start_key] = float(clip.get("start_sec") or 0.0)
+    if end_key not in st.session_state:
+        st.session_state[end_key] = float(clip.get("end_sec") or 0.0)
+    if label_key not in st.session_state:
+        prior_label = clip.get("label") or clip.get("region_label") or "speech"
+        st.session_state[label_key] = prior_label if prior_label in LABELS else "speech"
+    if quality_key not in st.session_state:
+        prior_quality = clip.get("quality") or ""
+        st.session_state[quality_key] = prior_quality if prior_quality in QUALITIES else ""
+    if text_key not in st.session_state:
+        decision = decisions.get(sid)
+        st.session_state[text_key] = rs.starting_text(clip, decision)
+
+    audio_source = _source_wav(video_id)
+    if audio_source:
+        source_duration = sf.info(str(audio_source)).duration
+        bounds = st.columns(2)
+        with bounds[0]:
+            st.number_input("Start (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=start_key)
+        with bounds[1]:
+            st.number_input("End (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=end_key)
+        if st.session_state[end_key] > st.session_state[start_key]:
+            payload = _audio_bytes(audio_source, st.session_state[start_key], st.session_state[end_key])
+            if payload:
+                _audio_player(payload, 1.0)
+            context_start = max(0.0, st.session_state[start_key] - 2.0)
+            context_end = st.session_state[end_key] + 2.0
+            context = _audio_bytes(audio_source, context_start, context_end)
+            if context:
+                with st.expander("Listen around the segment cuts (2 seconds of context)"):
+                    _audio_player(context, 1.0)
+    else:
+        audio_path = Path(clip["audio_abspath"]) if clip.get("audio_abspath") else None
+        if audio_path and audio_path.is_file():
+            _audio_player(audio_path.read_bytes(), 1.0)
+        else:
+            st.warning("Audio file is unavailable for this segment.")
+
+    with st.expander("Add, split, merge, or delete segments"):
+        st.caption(
+            "Structural edits and their audit history are stored in the review CSV. "
+            "WADA SNR is recalculated when source audio is available; new or "
+            "changed segments need fresh ASR transcripts."
+        )
+        if not reviewer:
+            st.info("Enter your name in Review settings to enable structural edits.")
+        split_key = f"split_point_{sid}"
+        if split_key not in st.session_state:
+            st.session_state[split_key] = (
+                st.session_state[start_key] + st.session_state[end_key]
+            ) / 2
+        st.number_input(
+            "Split this segment at (seconds)",
+            min_value=0.0,
+            step=0.05,
+            key=split_key,
+            disabled=not reviewer,
+        )
+        split_col, delete_col = st.columns(2)
+        if split_col.button("Split segment", key=f"split_{sid}", disabled=not reviewer):
+            try:
+                split_at = st.session_state[split_key]
+                child_snrs = (
+                    [_wada_snr(audio_source, st.session_state[start_key], split_at),
+                     _wada_snr(audio_source, split_at, st.session_state[end_key])]
+                    if audio_source else [None, None]
+                )
+                child_ids = rs.split_segment(video_id, sid, split_at, reviewer, META, snrs=child_snrs)
+                for child_id, (child_start, child_end), child_snr in zip(
+                    child_ids,
+                    [(st.session_state[start_key], split_at), (split_at, st.session_state[end_key])],
+                    child_snrs,
+                ):
+                    if audio_source:
+                        audio_file = _save_reviewed_audio(video_id, child_id, audio_source, child_start, child_end)
+                        rs.update_review(
+                            video_id, child_id, "pending", changed_by=reviewer,
+                            start=child_start, end=child_end, snr=child_snr,
+                            audio_file=audio_file, metadata_dir=META,
+                        )
+                st.session_state["review_notice"] = "Segment split. The original row remains marked deleted for audit."
+                st.rerun()
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(str(exc))
+        if delete_col.button("Delete segment", key=f"delete_{sid}", disabled=not reviewer):
+            try:
+                rs.delete_segment(video_id, sid, reviewer, META)
+                st.session_state["review_notice"] = "Segment marked deleted; its row and change history remain in the CSV."
+                st.rerun()
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(str(exc))
+
+        active_ids = [
+            c["segment_id"] for c in clips
+            if rs.status_of(decisions.get(c["segment_id"])) != "deleted"
+        ]
+        merge_choices = [candidate for candidate in active_ids if candidate != sid]
+        if merge_choices:
+            selected_merge = st.multiselect(
+                "Choose one other segment to merge with this one",
+                merge_choices,
+                max_selections=1,
+                key=f"merge_with_{sid}",
+                disabled=not reviewer,
+            )
+            if st.button(
+                "Merge selected segments",
+                key=f"merge_{sid}",
+                disabled=not reviewer or not selected_merge,
+            ):
+                try:
+                    other = next(c for c in clips if c["segment_id"] == selected_merge[0])
+                    merge_start = min(float(clip["start_sec"] or 0), float(other["start_sec"] or 0))
+                    merge_end = max(float(clip["end_sec"] or 0), float(other["end_sec"] or 0))
+                    merged_snr = _wada_snr(audio_source, merge_start, merge_end) if audio_source else None
+                    merged_id = rs.merge_segments(video_id, [sid, selected_merge[0]], reviewer, META, snr=merged_snr)
+                    if audio_source:
+                        merged_audio = _save_reviewed_audio(video_id, merged_id, audio_source, merge_start, merge_end)
+                        rs.update_review(
+                            video_id, merged_id, "pending", changed_by=reviewer,
+                            start=merge_start, end=merge_end, snr=merged_snr,
+                            audio_file=merged_audio, metadata_dir=META,
+                        )
+                    st.session_state["review_notice"] = "Segments merged. Source rows remain marked deleted for audit."
+                    st.rerun()
+                except (ValueError, KeyError, OSError) as exc:
+                    st.error(str(exc))
+
+        st.markdown("**Add a segment from the source audio**")
+        add_cols = st.columns(2)
+        add_start = add_cols[0].number_input(
+            "New segment start (seconds)", min_value=0.0,
+            max_value=float(source_duration) if audio_source else None, value=0.0,
+            step=0.05, key=f"add_start_{video_id}", disabled=not reviewer,
+        )
+        add_end = add_cols[1].number_input(
+            "New segment end (seconds)", min_value=0.0,
+            max_value=float(source_duration) if audio_source else None, value=1.0,
+            step=0.05, key=f"add_end_{video_id}", disabled=not reviewer,
+        )
+        add_label = st.selectbox(
+            "New segment label", LABELS,
+            key=f"add_label_{video_id}", disabled=not reviewer,
+        )
+        if st.button("Add segment", key=f"add_segment_{video_id}", disabled=not reviewer):
+            try:
+                new_id = rs.add_segment(
+                    video_id, add_start, add_end, reviewer,
+                    label=add_label,
+                    snr=_wada_snr(audio_source, add_start, add_end) if audio_source else None,
+                    metadata_dir=META,
+                )
+                if audio_source:
+                    new_audio = _save_reviewed_audio(video_id, new_id, audio_source, add_start, add_end)
+                    rs.update_review(
+                        video_id, new_id, "pending", changed_by=reviewer,
+                        start=add_start, end=add_end,
+                        snr=_wada_snr(audio_source, add_start, add_end),
+                        audio_file=new_audio, metadata_dir=META,
+                    )
+                st.session_state["review_notice"] = f"Added {new_id}; it is pending transcript and SNR review."
+                st.rerun()
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(str(exc))
+
+    triage = clip.get("triage_label") or "review_needed"
+    info, transcripts = st.columns([1, 2])
+    with info:
+        st.markdown(f"**Triage:** {triage}")
+        st.markdown(f"**Current review status:** {rs.status_of(decisions.get(sid))}")
+        if clip.get("wer") is not None:
+            st.caption(f"Model disagreement · WER {clip['wer']:.3f} · CER {clip.get('cer', 0):.3f}")
+        if clip.get("snr_wada_db") is not None:
+            st.caption(f"WADA SNR: {clip['snr_wada_db']:.2f} dB")
+        boundary_method = clip.get("boundary_method") or "unknown"
+        boundary_name = {
+            "energy_pause_v2": "detected pause",
+            "whisper_word_timestamps_v1": "Whisper word timestamp",
+        }.get(boundary_method, boundary_method.replace("_", " "))
+        st.caption(
+            f"Boundary: {boundary_name} · "
+            f"{clip.get('boundary_check') or 'not recorded'}"
+        )
+        st.markdown(
+            "**Review reasons**<br>" + _reason_badges(clip.get("triage_reasons")),
+            unsafe_allow_html=True,
+        )
+    with transcripts:
+        language_a = clip.get("asr_a_language") or "unknown"
+        language_b = clip.get("asr_b_language") or "unknown"
+        direction_a = "rtl" if language_a == "ar" else "ltr"
+        direction_b = "rtl" if language_b == "ar" else "ltr"
+        alignment_a = "right" if language_a == "ar" else "left"
+        alignment_b = "right" if language_b == "ar" else "left"
+        st.markdown(f"**Model A · faster-whisper · {html.escape(language_a)}**")
+        st.markdown(
+            f"<div style='direction:{direction_a};text-align:{alignment_a};font-size:1.2rem;line-height:1.8;padding:.55rem .7rem;border:1px solid rgba(128,128,128,.35);border-radius:8px;white-space:pre-wrap'>{html.escape(rs.clean_text(clip.get('asr_a_text')) or '—')}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(f"**Model B · {html.escape(clip.get('asr_b_engine') or 'Cohere')} · {html.escape(language_b)}**")
+        st.markdown(
+            f"<div style='direction:{direction_b};text-align:{alignment_b};font-size:1.2rem;line-height:1.8;padding:.55rem .7rem;border:1px solid rgba(128,128,128,.35);border-radius:8px;white-space:pre-wrap'>{html.escape(rs.clean_text(clip.get('asr_b_text')) or '—')}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown("**Model C · Gemma 4 audio ASR**")
+        st.markdown(
+            f"<div style='direction:rtl;text-align:right;font-size:1.2rem;line-height:1.8;padding:.55rem .7rem;border:1px solid rgba(128,128,128,.35);border-radius:8px;white-space:pre-wrap'>{html.escape(rs.clean_text(clip.get('asr_c_text')) or '—')}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"**Model D · {html.escape(clip.get('asr_d_engine') or 'Gemini')} · "
+            f"{html.escape(clip.get('asr_d_language') or 'ar')}**"
+        )
+        st.markdown(
+            f"<div style='direction:rtl;text-align:right;font-size:1.2rem;line-height:1.8;padding:.55rem .7rem;border:1px solid rgba(128,128,128,.35);border-radius:8px;white-space:pre-wrap'>{html.escape(rs.clean_text(clip.get('asr_d_text')) or '—')}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"**Model F · {html.escape(clip.get('asr_f_engine') or 'Jais-ASR')} · "
+            f"{html.escape(clip.get('asr_f_language') or 'EG')}**"
+        )
+        st.markdown(
+            f"<div style='direction:rtl;text-align:right;font-size:1.2rem;line-height:1.8;padding:.55rem .7rem;border:1px solid rgba(128,128,128,.35);border-radius:8px;white-space:pre-wrap'>{html.escape(rs.clean_text(clip.get('asr_f_text')) or '—')}</div>",
+            unsafe_allow_html=True,
+        )
+        asr_audio = Path(clip["audio_abspath"]) if clip.get("audio_abspath") else None
+        if st.button(
+            "Transcribe this segment with both models",
+            key=f"transcribe_review_{sid}",
+            disabled=not reviewer or not (asr_audio and asr_audio.is_file()),
+            help="Runs faster-whisper, then Cohere, and saves each result to the review CSV.",
+        ):
+            from src import transcriber
+
+            saved_a = False
+            try:
+                with st.spinner("Running Model A (faster-whisper)…"):
+                    model_a = transcriber.load_whisper()
+                    try:
+                        result_a = transcriber.transcribe_whisper(
+                            model_a, asr_audio, language="auto"
+                        )
+                    finally:
+                        del model_a
+                        transcriber.unload_model()
+                    rs.save_asr_results(
+                        video_id, sid, result_a, reviewer, metadata_dir=META
+                    )
+                    saved_a = True
+                    if not st.session_state.get(text_key):
+                        st.session_state[text_key] = result_a.get("asr_a_text", "")
+
+                detected_language = str(
+                    result_a.get("asr_a_language") or ""
+                ).lower().split("-")[0]
+                if detected_language not in transcriber.SUPPORTED_COHERE_LANGUAGES:
+                    st.session_state["review_notice"] = (
+                        f"Model A transcript saved. Model B was skipped because "
+                        f"Whisper detected unsupported language "
+                        f"'{detected_language or 'unknown'}'."
+                    )
+                    st.rerun()
+
+                with st.spinner("Running Model B (Cohere)…"):
+                    processor_b, model_b = transcriber.load_cohere()
+                    try:
+                        result_b = transcriber.transcribe_cohere(
+                            processor_b,
+                            model_b,
+                            asr_audio,
+                            language=detected_language,
+                            language_mode="auto",
+                        )
+                    finally:
+                        del model_b, processor_b
+                        transcriber.unload_model()
+                    rs.save_asr_results(
+                        video_id, sid, result_b, reviewer, metadata_dir=META
+                    )
+
+                st.session_state["review_notice"] = (
+                    f"Both model transcripts saved for {sid}."
+                )
+                st.rerun()
+            except Exception as exc:
+                if saved_a:
+                    st.session_state["review_notice"] = (
+                        f"Model A transcript saved for {sid}; Model B failed: {exc}"
+                    )
+                    st.rerun()
+                st.error(f"Could not transcribe {sid}: {exc}")
+
+        if st.button(
+            "Transcribe this segment with Gemma 4",
+            key=f"transcribe_gemma_{sid}",
+            disabled=not reviewer or not (asr_audio and asr_audio.is_file()),
+            help="Runs Gemma 4's audio model through llama.cpp; Ollama's Gemma endpoint does not accept audio.",
+        ):
+            from src import transcriber
+            try:
+                with st.spinner("Running Gemma 4 audio transcription…"):
+                    result_c = transcriber.transcribe_gemma4(asr_audio, language="auto")
+                rs.save_asr_results(video_id, sid, result_c, reviewer, metadata_dir=META)
+                st.session_state["review_notice"] = f"Gemma 4 transcript saved for {sid}."
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not transcribe {sid} with Gemma 4: {exc}")
+
+        gemini_ready, gemini_status = asr_transcriber.gemini_setup_status()
+        if st.button(
+            "Transcribe this segment with Gemini",
+            key=f"transcribe_gemini_{sid}",
+            disabled=not reviewer or not gemini_ready or not (asr_audio and asr_audio.is_file()),
+            help=f"{gemini_status} Sends this segment's audio to Gemini.",
+        ):
+            try:
+                with st.spinner("Transcribing this segment with Gemini…"):
+                    result_d = asr_transcriber.transcribe_gemini_api(asr_audio)
+                rs.save_asr_results(video_id, sid, result_d, reviewer, metadata_dir=META)
+                st.session_state["review_notice"] = f"Gemini transcript saved for {sid}."
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not transcribe {sid} with Gemini: {exc}")
+
+        jais_ready, jais_status = asr_transcriber.jais_asr_setup_status()
+        if st.button(
+            "Transcribe this segment with Jais-ASR",
+            key=f"transcribe_jais_{sid}",
+            disabled=not reviewer or not jais_ready or not (asr_audio and asr_audio.is_file()),
+            help=f"{jais_status} Runs locally; audio is sent to your local Jais-ASR server.",
+        ):
+            try:
+                with st.spinner("Transcribing this segment with Jais-ASR…"):
+                    result_f = asr_transcriber.transcribe_jais_asr_api(asr_audio)
+                rs.save_asr_results(video_id, sid, result_f, reviewer, metadata_dir=META)
+                st.session_state["review_notice"] = f"Jais-ASR transcript saved for {sid}."
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not transcribe {sid} with Jais-ASR: {exc}")
+
+    picks = st.columns(5)
+    if picks[0].button("Use Model A", key=f"use_a_{sid}", use_container_width=True):
+        st.session_state[text_key] = clip.get("asr_a_text") or ""
+        st.rerun()
+    if picks[1].button("Use Model B", key=f"use_b_{sid}", disabled=not clip.get("asr_b_text"), use_container_width=True):
+        st.session_state[text_key] = clip.get("asr_b_text") or ""
+        st.rerun()
+    if picks[2].button("Use Gemma 4", key=f"use_c_{sid}", disabled=not clip.get("asr_c_text"), use_container_width=True):
+        st.session_state[text_key] = clip.get("asr_c_text") or ""
+        st.rerun()
+    if picks[3].button("Use Gemini", key=f"use_d_{sid}", disabled=not clip.get("asr_d_text"), use_container_width=True):
+        st.session_state[text_key] = clip.get("asr_d_text") or ""
+        st.rerun()
+    if picks[4].button("Use Jais-ASR", key=f"use_f_{sid}", disabled=not clip.get("asr_f_text"), use_container_width=True):
+        st.session_state[text_key] = clip.get("asr_f_text") or ""
+        st.rerun()
+
+    st.markdown("#### Human annotation")
+    edit_cols = st.columns(2)
+    with edit_cols[0]:
+        st.selectbox("Segment label", LABELS, key=label_key)
+    with edit_cols[1]:
+        st.selectbox("Audio quality", QUALITIES, key=quality_key,
+                     format_func=lambda value: value or "Choose clean/noisy")
+        st.caption("Initial quality is clean at WADA SNR ≥20 dB; change it when listening shows otherwise.")
+    st.text_area("Final transcript", key=text_key, height=150)
+    speaker_turns = clip.get("speaker_turns") or []
+    with st.expander(f"Speaker turns · {len(speaker_turns)} detected", expanded=bool(speaker_turns)):
+        if not speaker_turns:
+            st.info("No diarization turns are saved for this segment. Enable speaker diarization in pipeline settings to generate them.")
+        else:
+            st.caption("Edit the speaker ID or turn text, then save these corrections separately from the final clip transcript.")
+            edited_turns = []
+            for turn_index, turn in enumerate(speaker_turns):
+                turn_start = float(turn.get("start_sec", 0.0))
+                turn_end = float(turn.get("end_sec", turn_start))
+                st.markdown(
+                    f"**Turn {turn_index + 1} · {turn_start:.2f}–{turn_end:.2f}s**"
+                )
+                if turn.get("overlaps_other_speaker"):
+                    st.caption("Overlapping speaker detected · verify the turn text and speaker assignment.")
+                turn_cols = st.columns([1, 3])
+                speaker_id = turn_cols[0].text_input(
+                    "Speaker ID",
+                    value=str(turn.get("speaker_id") or "unknown"),
+                    key=f"speaker_id_{sid}_{turn_index}",
+                ).strip() or "unknown"
+                turn_text = turn_cols[1].text_area(
+                    "What they said",
+                    value=turn.get("text", ""),
+                    key=f"speaker_text_{sid}_{turn_index}",
+                    height=75,
+                )
+                edited_turns.append({**turn, "speaker_id": speaker_id, "text": turn_text})
+            if st.button(
+                "Save speaker-turn corrections",
+                key=f"save_speaker_turns_{sid}",
+                disabled=not reviewer,
+            ):
+                try:
+                    rs.save_speaker_turns(video_id, sid, edited_turns, reviewer, metadata_dir=META)
+                    st.session_state["review_notice"] = f"Speaker turns saved for {sid}."
+                    st.rerun()
+                except (ValueError, KeyError, OSError) as exc:
+                    st.error(str(exc))
+    if clip.get("gemma_msa_text"):
+        st.markdown(f"**Saved MSA suggestion:** {html.escape(clip['gemma_msa_text'])}")
+
+    action_cols = st.columns([2, 1, 1, 1, 1])
+    save = action_cols[0].button(
+        "Save & next pending", type="primary", key=f"save_{sid}",
+        use_container_width=True, shortcut="Alt+S",
+    )
+    reject = action_cols[1].button(
+        "Mark difficult", key=f"reject_{sid}", use_container_width=True,
+        shortcut="Alt+D",
+    )
+    back = action_cols[2].button(
+        "Previous", key=f"back_{sid}", disabled=pos == 0,
+        use_container_width=True, shortcut="K",
+    )
+    skip = action_cols[3].button(
+        "Next", key=f"skip_{sid}", disabled=pos >= len(queue) - 1,
+        use_container_width=True, shortcut="J",
+    )
+    reopen = action_cols[4].button(
+        "Reopen", key=f"reopen_{sid}",
+        disabled=rs.status_of(decisions.get(sid)) == "pending",
+        use_container_width=True,
+    )
+    st.caption("Shortcuts: J next · K previous · Alt+S save and continue · Alt+D mark difficult. Shortcuts pause while you type in an input.")
+
+    if back:
+        st.session_state["review_pos"] = max(0, pos - 1)
+        st.rerun()
+    if skip:
+        st.session_state["review_pos"] = min(len(queue) - 1, pos + 1)
+        st.rerun()
+    if save or reject or reopen:
+        if not reviewer:
+            st.error("Enter your name in Review settings before saving changes.")
+        else:
+            final_text = "" if reject else st.session_state[text_key]
+            if not reject and not rs.clean_text(final_text):
+                st.error("Final transcript cannot be empty. Use Mark difficult if it is unrecoverable.")
+            elif st.session_state[end_key] <= st.session_state[start_key]:
+                st.error("Segment end must be later than its start.")
+            else:
+                if reopen:
+                    status = "pending"
+                elif reject:
+                    status = "rejected"
+                elif rs.clean_text(final_text) in {
+                    rs.clean_text(clip.get("asr_a_text")),
+                    rs.clean_text(clip.get("asr_b_text")),
+                    rs.clean_text(clip.get("asr_c_text")),
+                    rs.clean_text(clip.get("asr_d_text")),
+                    rs.clean_text(clip.get("asr_e_text")),
+                    rs.clean_text(clip.get("asr_f_text")),
+                }:
+                    status = "accepted"
+                else:
+                    status = "corrected"
+                try:
+                    bounds_changed = (
+                        abs(st.session_state[start_key] - float(clip.get("start_sec") or 0.0)) > 0.001
+                        or abs(st.session_state[end_key] - float(clip.get("end_sec") or 0.0)) > 0.001
+                    )
+                    audio_file = clip.get("audio_path") or ""
+                    if audio_source and bounds_changed:
+                        audio_file = _save_reviewed_audio(
+                            video_id, sid, audio_source,
+                            st.session_state[start_key], st.session_state[end_key],
+                        )
+                    rs.update_review(
+                        video_id=video_id,
+                        segment_id=sid,
+                        status=status,
+                        final_transcript=final_text,
+                        label=st.session_state[label_key],
+                        quality=st.session_state[quality_key],
+                        changed_by=reviewer,
+                        start=st.session_state[start_key],
+                        end=st.session_state[end_key],
+                        snr=(
+                            _wada_snr(audio_source, st.session_state[start_key], st.session_state[end_key])
+                            if audio_source else None
+                        ),
+                        audio_file=audio_file,
+                        metadata_dir=META,
+                    )
+                    if not (show_status == "All segments" and reopen):
+                        if show_status == "Pending only":
+                            # The saved row drops out of this queue, so its index now
+                            # points directly at the next pending segment.
+                            st.session_state["review_pos"] = min(pos, len(queue) - 1)
+                        else:
+                            st.session_state["review_pos"] = min(pos + 1, len(queue) - 1)
+                    st.session_state["review_notice"] = f"Saved {status} for {sid}; change history is in the CSV."
+                    st.rerun()
+                except (ValueError, KeyError, OSError) as exc:
+                    st.error(str(exc))
+
+
+def _step_browse_segment(state_key, segment_ids, step):
+    current = st.session_state.get(state_key)
+    try:
+        index = segment_ids.index(current)
+    except ValueError:
+        index = 0
+    index = min(max(index + step, 0), len(segment_ids) - 1)
+    st.session_state[state_key] = segment_ids[index]
+
+
+def _render_segments():
+    st.title("Browse segments")
+    st.caption(
+        "Move through the recording in order, listen to each clip, and compare "
+        "both model transcripts with the final transcript."
+    )
+    videos = _videos()
+    if not videos:
+        st.info("No transcript records yet. Run the pipeline first.")
+        return
+    video_id = st.selectbox("Recording", videos, key="browse_video")
+    try:
+        clips = rs.load_clips(
+            video_id, META, PROJECT_ROOT, include_unreviewed=True
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        st.error(str(exc))
+        return
+
+    include_deleted = st.checkbox(
+        "Include deleted segments", value=False, key=f"browse_deleted_{video_id}"
+    )
+    browse_clips = [
+        clip for clip in clips
+        if include_deleted or rs.status_of(clip) != "deleted"
+    ]
+    browse_filters = st.columns([2, 1])
+    segment_search = browse_filters[0].text_input(
+        "Find a segment or transcript", key=f"browse_search_{video_id}",
+        placeholder="Segment ID or transcript text",
+    ).strip().casefold()
+    status_options = ["All statuses"] + sorted({rs.status_of(clip) for clip in browse_clips})
+    selected_status = browse_filters[1].selectbox(
+        "Review status", status_options, key=f"browse_status_{video_id}"
+    )
+    if selected_status != "All statuses":
+        browse_clips = [clip for clip in browse_clips if rs.status_of(clip) == selected_status]
+    if segment_search:
+        browse_clips = [
+            clip for clip in browse_clips
+            if segment_search in " ".join(str(clip.get(field) or "") for field in (
+                "segment_id", "final_transcript", "asr_a_text", "asr_b_text",
+                "asr_c_text", "asr_d_text", "asr_e_text", "asr_f_text"
+            )).casefold()
+        ]
+    if not browse_clips:
+        st.info("No segments are available with these settings.")
+        return
+
+    segment_ids = [clip["segment_id"] for clip in browse_clips]
+    state_key = f"browse_segment_{video_id}"
+    if st.session_state.get(state_key) not in segment_ids:
+        st.session_state[state_key] = segment_ids[0]
+    clip_by_id = {clip["segment_id"]: clip for clip in browse_clips}
+    format_by_id = {
+        clip["segment_id"]: (
+            f"{index + 1:04d} · {clip['segment_id']} · "
+            f"{clip.get('start_sec') or 0:.2f}–{clip.get('end_sec') or 0:.2f}s"
+        )
+        for index, clip in enumerate(browse_clips)
+    }
+
+    previous, selector, following = st.columns([1, 6, 1])
+    current_index = segment_ids.index(st.session_state[state_key])
+    previous.button(
+        "← Previous",
+        key=f"browse_previous_{video_id}",
+        disabled=current_index == 0,
+        on_click=_step_browse_segment,
+        args=(state_key, segment_ids, -1),
+        use_container_width=True,
+    )
+    selector.selectbox(
+        "Segment",
+        segment_ids,
+        key=state_key,
+        format_func=lambda sid: format_by_id[sid],
+        label_visibility="collapsed",
+    )
+    following.button(
+        "Next →",
+        key=f"browse_next_{video_id}",
+        disabled=current_index >= len(segment_ids) - 1,
+        on_click=_step_browse_segment,
+        args=(state_key, segment_ids, 1),
+        use_container_width=True,
+    )
+
+    selected_id = st.session_state[state_key]
+    clip = clip_by_id[selected_id]
+    index = segment_ids.index(selected_id)
+    start = clip.get("start_sec") or 0.0
+    end = clip.get("end_sec") or start
+    st.subheader(f"Segment {index + 1} of {len(browse_clips)} · {selected_id}")
+    st.caption(
+        f"{start:.3f}–{end:.3f}s · "
+        f"{clip.get('label') or clip.get('region_label') or 'unlabeled'} · "
+        f"Review: {rs.status_of(clip)}"
+    )
+    boundary_method = clip.get("boundary_method") or "unknown"
+    boundary_name = {
+        "energy_pause_v2": "detected pause",
+        "whisper_word_timestamps_v1": "Whisper word timestamp",
+    }.get(boundary_method, boundary_method.replace("_", " "))
+    st.caption(f"Boundary method: {boundary_name} · Check: {clip.get('boundary_check') or 'not recorded'}")
+
+    source_audio = _source_wav(video_id)
+    if source_audio and end > start:
+        timeline = _timeline_figure(source_audio, start, end)
+        if timeline is not None:
+            st.pyplot(timeline, use_container_width=True)
+            plt.close(timeline)
+        payload = _audio_bytes(source_audio, start, end)
+        if payload:
+            _audio_player(payload, 1.0)
+    else:
+        audio_path = Path(clip["audio_abspath"]) if clip.get("audio_abspath") else None
+        if audio_path and audio_path.is_file():
+            _audio_player(audio_path.read_bytes(), 1.0)
+        else:
+            st.warning("Audio file is unavailable for this segment.")
+
+    transcript_items = [
+        ("Model A · faster-whisper", clip.get("asr_a_language"), clip.get("asr_a_text")),
+        (f"Model B · {clip.get('asr_b_engine') or 'Cohere'}", clip.get("asr_b_language"), clip.get("asr_b_text")),
+        (f"Model C · {clip.get('asr_c_engine') or 'Gemma 4'}", clip.get("asr_c_language") or "ar", clip.get("asr_c_text")),
+        (f"Model D · {clip.get('asr_d_engine') or 'Gemini'}", clip.get("asr_d_language") or "ar", clip.get("asr_d_text")),
+        (f"Model F · {clip.get('asr_f_engine') or 'Jais-ASR'}", clip.get("asr_f_language") or "EG", clip.get("asr_f_text")),
+        ("Gemma · MSA suggestion", "ar", clip.get("gemma_msa_text")),
+        ("Final transcript", None, clip.get("final_transcript")),
+    ]
+    for offset in range(0, len(transcript_items), 4):
+        transcript_columns = st.columns(min(4, len(transcript_items) - offset))
+        for column, (title, language, transcript) in zip(
+            transcript_columns, transcript_items[offset:offset + 4]
+        ):
+            language = language or ""
+            direction = "rtl" if language.startswith("ar") else "ltr"
+            alignment = "right" if language.startswith("ar") else "left"
+            column.markdown(f"**{html.escape(title)}**")
+            if language:
+                column.caption(language)
+            column.markdown(
+                f"<div style='direction:{direction};text-align:{alignment};min-height:8rem;"
+                "padding:.6rem;border:1px solid rgba(128,128,128,.35);border-radius:8px;"
+                f"white-space:pre-wrap'>{html.escape(rs.clean_text(transcript) or '—')}</div>",
+                unsafe_allow_html=True,
+            )
+
+    speaker_turns = clip.get("speaker_turns") or []
+    st.markdown("#### Speaker turns")
+    if speaker_turns:
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "start (s)": turn.get("start_sec"),
+                    "end (s)": turn.get("end_sec"),
+                    "speaker": turn.get("speaker_id"),
+                    "what they said": turn.get("text") or "",
+                    "overlap": bool(turn.get("overlaps_other_speaker", False)),
+                }
+                for turn in speaker_turns
+            ]),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.caption("No speaker turns saved for this segment. Enable speaker diarization when running the pipeline.")
+
+    rows = [
+        {
+            "segment_id": item["segment_id"],
+            "start": item.get("start_sec"),
+            "end": item.get("end_sec"),
+            "label": item.get("label") or item.get("region_label"),
+            "review_status": rs.status_of(item),
+            "Model A": item.get("asr_a_text"),
+            "Model B": item.get("asr_b_text"),
+            "Model C · Gemma 4": item.get("asr_c_text"),
+            "Model D · Gemini": item.get("asr_d_text"),
+            "Model F · Jais-ASR": item.get("asr_f_text"),
+            "Gemma · MSA": item.get("gemma_msa_text"),
+            "Final": item.get("final_transcript"),
+        }
+        for item in browse_clips
+    ]
+    with st.expander("All segments in this recording"):
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    speaker_rows = []
+    for item in browse_clips:
+        for turn in item.get("speaker_turns", []) or []:
+            speaker_rows.append({
+                "segment_id": item["segment_id"],
+                "start": turn.get("start_sec"),
+                "end": turn.get("end_sec"),
+                "speaker_id": turn.get("speaker_id"),
+                "text": turn.get("text"),
+                "overlaps_other_speaker": turn.get("overlaps_other_speaker", False),
+            })
+    if speaker_rows:
+        speaker_df = pd.DataFrame(speaker_rows)
+        with st.expander(f"Speaker turns in this recording · {len(speaker_rows)}"):
+            st.dataframe(speaker_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Download speaker-turn CSV",
+                speaker_df.to_csv(index=False).encode("utf-8-sig"),
+                f"{video_id}_speaker_turns.csv",
+                "text/csv",
+                key=f"download_speaker_turns_{video_id}",
+            )
+    csv_file = rs.csv_path(video_id, META)
+    if csv_file.exists():
+        st.download_button("Download CSV", csv_file.read_bytes(), csv_file.name, "text/csv")
+
+
+def _render_analysis():
+    st.title("Audio and region analysis")
+    plots_dir = PROJECT_ROOT / "outputs" / "plots"
+    regions_dir = PROJECT_ROOT / "data" / "processed"
+    region_files = sorted(regions_dir.glob("*_regions.json")) if regions_dir.exists() else []
+    if not region_files:
+        st.info("Run the pipeline to generate spectrograms and classified regions.")
+        return
+
+    path = st.selectbox(
+        "Classified recording",
+        region_files,
+        format_func=lambda value: value.name.removesuffix("_regions.json"),
+    )
+    video_id = path.name.removesuffix("_regions.json")
+    try:
+        regions = json.loads(path.read_text(encoding="utf-8"))
+        if not regions:
+            st.info("No regions were classified for this recording.")
+            return
+
+        audio_source = _source_wav(video_id)
+        left, right = st.columns(2)
+        with left:
+            st.subheader("Spectrogram and region labels")
+            if audio_source:
+                audio_duration = sf.info(str(audio_source)).duration
+                preview_start = st.number_input(
+                    "Preview start (seconds)", min_value=0.0,
+                    max_value=max(0.0, float(audio_duration) - 1.0),
+                    value=min(60.0, max(0.0, float(audio_duration) - 10.0)),
+                    step=1.0,
+                    key=f"region_preview_start_{video_id}",
+                )
+                figure = _region_spectrogram(audio_source, regions, preview_start)
+                if figure is not None:
+                    st.pyplot(figure, use_container_width=True)
+                    plt.close(figure)
+            else:
+                st.info("Source audio is unavailable for this recording.")
+        with right:
+            st.subheader("Amplitude envelope")
+            envelopes = sorted(plots_dir.glob(f"*{video_id}*_envelope.png")) if plots_dir.exists() else []
+            if envelopes:
+                st.image(str(envelopes[-1]), caption=envelopes[-1].name, use_container_width=True)
+            else:
+                st.info("No envelope plot is available for this recording.")
+
+        st.markdown("#### Correct region labels and boundaries")
+        st.caption("Changes update the saved region manifest and an append-only region audit CSV. Existing segment audio is not regenerated by this editor.")
+        editable = pd.DataFrame([
+            {"start_sec": row.get("start_sec", 0.0),
+             "end_sec": row.get("end_sec", 0.0),
+             "label": row.get("label", "mixed")}
+            for row in regions
+        ])
+        changed = st.data_editor(
+            editable,
+            hide_index=True,
+            use_container_width=True,
+            num_rows="fixed",
+            key=f"regions_editor_{video_id}",
+            column_config={
+                "start_sec": st.column_config.NumberColumn("Start (s)", min_value=0.0, step=0.05, format="%.3f"),
+                "end_sec": st.column_config.NumberColumn("End (s)", min_value=0.0, step=0.05, format="%.3f"),
+                "label": st.column_config.SelectboxColumn("Region label", options=["speech", "silence", "music", "mixed"], required=True),
+            },
+        )
+        editor_reviewer = st.text_input("Your name (region audit)", key="region_reviewer").strip()
+        if st.button("Save region corrections", key=f"save_regions_{video_id}", type="primary"):
+            if not editor_reviewer:
+                st.error("Enter your name so region changes are attributable.")
+                return
+            updated = []
+            events = []
+            previous_end = -1.0
+            duration = sf.info(str(audio_source)).duration if audio_source else None
+            for index, row in enumerate(changed.to_dict("records")):
+                start, end = float(row["start_sec"]), float(row["end_sec"])
+                label = str(row["label"])
+                if start < 0 or end <= start or start < previous_end:
+                    st.error("Region times must be valid, ordered, and non-overlapping.")
+                    return
+                if duration is not None and end > duration:
+                    st.error("A region boundary extends past the source audio duration.")
+                    return
+                previous_end = end
+                original = regions[index]
+                revised = dict(original)
+                revised.update({"start_sec": round(start, 3), "end_sec": round(end, 3), "label": label})
+                updated.append(revised)
+                if (float(original.get("start_sec", 0)) != start
+                        or float(original.get("end_sec", 0)) != end
+                        or original.get("label") != label):
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    event = {
+                        "changed_at": stamp,
+                        "changed_by": editor_reviewer,
+                        "video_id": video_id,
+                        "region_index": index,
+                        "before_start": original.get("start_sec", ""),
+                        "before_end": original.get("end_sec", ""),
+                        "before_label": original.get("label", ""),
+                        "after_start": round(start, 3),
+                        "after_end": round(end, 3),
+                        "after_label": label,
+                    }
+                    revised.setdefault("human_changes", []).append(event)
+                    events.append(event)
+            if not events:
+                st.info("No region values changed.")
+                return
+            try:
+                audit_path = META / f"{video_id}_region_changes.csv"
+                audit_path.parent.mkdir(parents=True, exist_ok=True)
+                fields = list(events[0])
+                is_new = not audit_path.exists()
+                with audit_path.open("a", encoding="utf-8", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+                    if is_new:
+                        writer.writeheader()
+                    writer.writerows(events)
+                temporary = path.with_name(path.name + ".tmp")
+                temporary.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+                temporary.replace(path)
+                updated_segments = 0
+                if rs.csv_path(video_id, META).exists():
+                    clips = rs.load_clips(video_id, META, PROJECT_ROOT)
+                    for clip in clips:
+                        if rs.status_of(clip) == "deleted":
+                            continue
+                        midpoint = ((clip.get("start_sec") or 0) + (clip.get("end_sec") or 0)) / 2
+                        matching = next((r for r in updated if r["start_sec"] <= midpoint < r["end_sec"]), None)
+                        if not matching or matching.get("label") not in LABELS:
+                            continue
+                        if clip.get("label") == matching.get("label"):
+                            continue
+                        rs.update_review(
+                            video_id=video_id,
+                            segment_id=clip["segment_id"],
+                            status=rs.status_of(clip),
+                            final_transcript=clip.get("final_transcript"),
+                            label=matching["label"],
+                            quality=clip.get("quality"),
+                            changed_by=editor_reviewer,
+                            start=clip.get("start_sec"),
+                            end=clip.get("end_sec"),
+                            snr=clip.get("snr_wada_db"),
+                            audio_file=clip.get("audio_path") or "",
+                            metadata_dir=META,
+                        )
+                        updated_segments += 1
+                st.session_state["region_notice"] = (
+                    f"Saved {len(events)} region change(s) and appended the CSV audit. "
+                    f"Updated {updated_segments} overlapping segment label(s) in the review CSV."
+                )
+                st.rerun()
+            except OSError as exc:
+                st.error(f"Could not save region corrections: {exc}")
+        notice = st.session_state.pop("region_notice", None)
+        if notice:
+            st.success(notice)
+        full_frame = pd.DataFrame(regions)
+        if not full_frame.empty:
+            full_frame["duration_sec"] = (full_frame["end_sec"] - full_frame["start_sec"]).round(3)
+            with st.expander("Classifier confidence and method"):
+                columns = [c for c in ("start_sec", "end_sec", "duration_sec", "label", "confidence", "method") if c in full_frame]
+                st.dataframe(full_frame[columns], use_container_width=True, hide_index=True)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        st.error(f"Could not read or edit region records: {exc}")
+
+
+with st.sidebar:
+    st.markdown('<div style="display:flex;align-items:center;gap:.65rem;margin:.15rem 0 1.35rem"><div style="width:2.45rem;height:2.45rem;display:grid;place-items:center;border-radius:12px;background:linear-gradient(145deg,#e15b70,#a84a6c);font-size:1.25rem">🎙</div><div><div style="font-size:1.02rem;font-weight:800;color:#edf1f7;letter-spacing:-.02em">Corpus Studio</div><div style="font-size:.67rem;color:#91a0b5;letter-spacing:.12em">SPEECH DATA WORKSPACE</div></div></div>', unsafe_allow_html=True)
+    st.caption("WORKSPACE NAVIGATION")
+    page = st.radio(
+        "Workspace",
+        ["Run pipeline", "Review and export", "Browse segments", "Audio analysis"],
+        key="workspace_page",
+        label_visibility="collapsed",
+    )
+    st.divider()
+    st.divider()
+    st.caption("CORPUS AT A GLANCE")
+    video_count = len(_videos())
+    segment_dir = PROJECT_ROOT / "data" / "segments"
+    segment_count = len(list(segment_dir.glob("*.wav"))) if segment_dir.exists() else 0
+    metric_cols = st.columns(2)
+    metric_cols[0].metric("Recordings", video_count)
+    metric_cols[1].metric("Audio clips", segment_count)
+
+if page == "Run pipeline":
+    _render_pipeline()
+elif page == "Review and export":
+    _render_review()
+elif page == "Browse segments":
+    _render_segments()
+else:
+    _render_analysis()

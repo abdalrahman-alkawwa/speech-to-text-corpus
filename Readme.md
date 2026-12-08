@@ -19,6 +19,9 @@ The pipeline includes:
 
 ## 2. Prerequisites
 
+Optional Gemini and local Jais-ASR comparison setup is documented in
+[CLOUD_ASR_SETUP.md](CLOUD_ASR_SETUP.md).
+
 Install the following before starting:
 
 | Software | Purpose |
@@ -322,3 +325,55 @@ If a package does not support Python 3.13, consider creating a Python 3.11 envir
 - [ ] Final dataset reviewed.
 
 **Core principle:** Dataset quality and accurate speech boundaries are more important than maximizing the number of generated segments.
+
+## 12. Optional Arabic MSA Mapping and Summary
+
+The review workspace provides two independent, optional Gemma 4 actions after
+human transcript review:
+
+- **Generate MSA equivalent** maps one saved, human-reviewed final transcript
+  to Modern Standard Arabic. Its suggestion is stored in the review CSV as
+  `gemma_msa_text`. Editing the final transcript clears its previous MSA
+  suggestion. It does not generate a summary.
+- **Generate or refresh Arabic summary** summarizes only saved final transcripts
+  with a human accepted/corrected review decision. It writes
+  `metadata/<video_id>_review_summary.json`. It does not perform MSA mapping.
+
+Neither action runs during the transcription pipeline. The project uses a
+local Ollama server and defaults to the quantized `gemma4:e2b` tag, sized for a
+laptop with an 8 GB GPU. Install Ollama for Windows, then download the model
+once in PowerShell:
+
+```powershell
+ollama pull gemma4:e2b
+```
+
+Keep Ollama running while using the review workspace. The app calls Ollama at
+`http://127.0.0.1:11434`; transcript text stays on the machine. Set
+`GEMMA_OLLAMA_MODEL` before starting the dashboard to select another installed
+tag, or `GEMMA_OLLAMA_URL` to use another local Ollama address. The initial
+model download is several gigabytes. The E4B tag may provide stronger quality
+but needs more memory (`ollama pull gemma4:e4b`).
+
+The app caps Ollama's context at 2,048 tokens and batches at 128 to reduce GPU
+memory pressure on Windows laptops. Override the context with
+`GEMMA_OLLAMA_NUM_CTX` only if your hardware has more available memory.
+
+## Optional speaker diarization and identification
+
+Install these dependencies in a separate environment so they do not change the main ASR setup:
+
+```powershell
+py -3.13 -m venv .venv-diar
+.\.venv-diar\Scripts\Activate.ps1
+python -m pip install -r requirements-diarization.txt
+```
+
+Point the pipeline to that environment's Python with `DIARIZATION_PYTHON` when running the pipeline. For speaker identification, activate `.venv-diar` and use a recording that already has pipeline diarization metadata:
+
+```powershell
+python src/speaker_id.py enroll --video-id ID --speaker SPEAKER_00 --name "Host"
+python src/speaker_id.py identify --video-id ID
+```
+
+Use `identify --apply` to save confident matches to `metadata/ID_speaker_names.json`; the full scores and statuses are saved to `metadata/ID_speaker_identities.json`. Matches require at least 15 seconds of clean speech to enroll from a diarized recording. The voice registry is kept locally at `speakers/registry.json`.

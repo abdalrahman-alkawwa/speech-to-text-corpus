@@ -33,7 +33,23 @@ CSV_COLUMNS = [
     "model_A_language",
     "model_B_transcript",
     "model_B_language",
+    "model_C_transcript",
+    "model_C_language",
+    "model_D_transcript",
+    "model_D_language",
+    "model_D_engine",
+    "model_E_transcript",
+    "model_E_language",
+    "model_E_engine",
+    "model_F_transcript",
+    "model_F_language",
+    "model_F_engine",
+    "speaker_turns_json",
+    "speaker_reviewed_by",
+    "gemma_msa_text",
+    "gemma_msa_model",
     "final_transcript",
+    "human_reviewed_by",
     "status",
     "review_status",
     "automatic_status",
@@ -171,7 +187,12 @@ def ensure_csv(
         has_model_transcript = bool(
             clean_text(record.get("asr_a_text"))
             or clean_text(record.get("asr_b_text"))
+            or clean_text(record.get("asr_c_text"))
+            or clean_text(record.get("asr_d_text"))
+            or clean_text(record.get("asr_e_text"))
+            or clean_text(record.get("asr_f_text"))
         )
+        has_speaker_turns = bool(record.get("speaker_turns"))
         has_saved_human_work = bool(
             clean_text(previous.get("final_transcript"))
             or clean_text(previous.get("changed_by"))
@@ -182,7 +203,7 @@ def ensure_csv(
         # transcription. Keep those untouched clips out of review/export until
         # at least one engine has supplied text. Retain rows with prior human
         # work so refreshing the CSV never discards an annotation.
-        if not has_model_transcript and not has_saved_human_work:
+        if not has_model_transcript and not has_speaker_turns and not has_saved_human_work:
             continue
 
         segment = segment_by_id.get(sid, {})
@@ -210,11 +231,27 @@ def ensure_csv(
             "model_A_language": record.get("asr_a_language", ""),
             "model_B_transcript": record.get("asr_b_text", ""),
             "model_B_language": record.get("asr_b_language", ""),
+            "model_C_transcript": record.get("asr_c_text", ""),
+            "model_C_language": record.get("asr_c_language", ""),
+            "model_D_transcript": record.get("asr_d_text", ""),
+            "model_D_language": record.get("asr_d_language", ""),
+            "model_D_engine": record.get("asr_d_engine", ""),
+            "model_E_transcript": record.get("asr_e_text", ""),
+            "model_E_language": record.get("asr_e_language", ""),
+            "model_E_engine": record.get("asr_e_engine", ""),
+            "model_F_transcript": record.get("asr_f_text", ""),
+            "model_F_language": record.get("asr_f_language", ""),
+            "model_F_engine": record.get("asr_f_engine", ""),
+            "speaker_turns_json": json.dumps(record.get("speaker_turns", []), ensure_ascii=False),
+            "speaker_reviewed_by": "",
+            "gemma_msa_text": record.get("gemma_msa_text", ""),
+            "gemma_msa_model": record.get("gemma_msa_model", ""),
             "final_transcript": (
                 record.get("asr_b_text", "")
                 if _corpus_status(record.get("triage_label")) == "accepted"
                 else record.get("final_transcript", "")
             ),
+            "human_reviewed_by": "",
             "status": _corpus_status(record.get("triage_label")),
             "review_status": _initial_status(record),
             "automatic_status": _corpus_status(record.get("triage_label")),
@@ -252,7 +289,14 @@ def ensure_csv(
                 row["review_status"] = _initial_status(record)
             for field in (
                 "start", "end", "label", "quality", "final_transcript", "audio_file",
-                "changed_by", "changed_at", "change_log",
+                "model_C_transcript", "model_C_language",
+                "model_D_transcript", "model_D_language",
+                "model_D_engine", "model_E_transcript", "model_E_language",
+                "model_E_engine", "model_F_transcript", "model_F_language",
+                "model_F_engine",
+                "speaker_turns_json", "speaker_reviewed_by",
+                "changed_by", "changed_at", "change_log", "gemma_msa_text", "gemma_msa_model",
+                "human_reviewed_by",
             ):
                 if field in previous:
                     if (
@@ -304,6 +348,7 @@ def load_clips(
     video_id: str,
     metadata_dir: Path = METADATA_DIR,
     root: Path = PROJECT_ROOT,
+    include_unreviewed: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Load review rows from CSV and enrich them with supplementary JSON metadata.
@@ -348,6 +393,24 @@ def load_clips(
         clip["asr_a_language"] = row.get("model_A_language") or clip.get("asr_a_language")
         clip["asr_b_text"] = row.get("model_B_transcript") or clip.get("asr_b_text", "")
         clip["asr_b_language"] = row.get("model_B_language") or clip.get("asr_b_language")
+        clip["asr_c_text"] = row.get("model_C_transcript") or clip.get("asr_c_text", "")
+        clip["asr_c_language"] = row.get("model_C_language") or clip.get("asr_c_language")
+        clip["asr_d_text"] = row.get("model_D_transcript") or clip.get("asr_d_text", "")
+        clip["asr_d_language"] = row.get("model_D_language") or clip.get("asr_d_language")
+        clip["asr_d_engine"] = row.get("model_D_engine") or clip.get("asr_d_engine")
+        clip["asr_e_text"] = row.get("model_E_transcript") or clip.get("asr_e_text", "")
+        clip["asr_e_language"] = row.get("model_E_language") or clip.get("asr_e_language")
+        clip["asr_e_engine"] = row.get("model_E_engine") or clip.get("asr_e_engine")
+        clip["asr_f_text"] = row.get("model_F_transcript") or clip.get("asr_f_text", "")
+        clip["asr_f_language"] = row.get("model_F_language") or clip.get("asr_f_language")
+        clip["asr_f_engine"] = row.get("model_F_engine") or clip.get("asr_f_engine")
+        try:
+            clip["speaker_turns"] = json.loads(
+                row.get("speaker_turns_json")
+                or json.dumps(clip.get("speaker_turns", []), ensure_ascii=False)
+            )
+        except (TypeError, json.JSONDecodeError):
+            clip["speaker_turns"] = clip.get("speaker_turns", []) or []
 
         clip["video_id"] = video_id
         clip["start_sec"] = _as_float(row.get("start"))
@@ -368,6 +431,41 @@ def load_clips(
         )
 
         clips.append(clip)
+
+    if include_unreviewed:
+        # The review CSV intentionally omits untouched clips with no ASR or
+        # human work. Browsing needs the full segment manifest so users can
+        # listen to every exported voice clip, including not-yet-transcribed ones.
+        included_ids = {clip["segment_id"] for clip in clips}
+        for segment in segments:
+            sid = segment.get("segment_id")
+            if not sid or sid in included_ids:
+                continue
+
+            transcript = transcript_by_id.get(sid, {})
+            clip = dict(transcript)
+            clip.update(segment)
+            start = segment.get("start_sec", transcript.get("start_sec", ""))
+            end = segment.get("end_sec", transcript.get("end_sec", ""))
+            audio_path = segment.get("audio_path") or transcript.get("audio_path")
+            clip.update({
+                "video_id": video_id,
+                "segment_id": sid,
+                "start": start,
+                "end": end,
+                "start_sec": _as_float(start),
+                "end_sec": _as_float(end),
+                "label": segment.get("region_label") or transcript.get("region_label", ""),
+                "audio_path": audio_path,
+                "audio_abspath": str(Path(root) / audio_path) if audio_path else None,
+                "review_status": _initial_status(transcript),
+                "status": _corpus_status(transcript.get("triage_label")),
+                "speaker_turns": segment.get("speaker_turns", transcript.get("speaker_turns", [])),
+            })
+            if clip["start_sec"] is not None and clip["end_sec"] is not None:
+                clip["duration_sec"] = clip["end_sec"] - clip["start_sec"]
+            included_ids.add(sid)
+            clips.append(clip)
 
     return sorted(
         clips,
@@ -470,6 +568,7 @@ def update_review(
                 "status": row.get("status", "difficult"),
                 "review_status": row.get("review_status", row.get("status", "pending")),
                 "final_transcript": row.get("final_transcript", ""),
+                "human_reviewed_by": row.get("human_reviewed_by", ""),
                 "label": row.get("label", ""),
                 "quality": row.get("quality", ""),
                 "snr": row.get("snr", ""),
@@ -488,7 +587,14 @@ def update_review(
                 row["status"] = row.get("automatic_status") or "human_choice"
 
             if final_transcript is not None:
-                row["final_transcript"] = clean_text(final_transcript) or ""
+                cleaned_final = clean_text(final_transcript) or ""
+                if cleaned_final != clean_text(row.get("final_transcript")):
+                    row["gemma_msa_text"] = ""
+                    row["gemma_msa_model"] = ""
+                row["final_transcript"] = cleaned_final
+            row["human_reviewed_by"] = (
+                reviewer if status in ("accepted", "corrected") else ""
+            )
 
             if label is not None:
                 row["label"] = label
@@ -508,6 +614,7 @@ def update_review(
                 "status": row.get("status", "difficult"),
                 "review_status": row.get("review_status", "pending"),
                 "final_transcript": row.get("final_transcript", ""),
+                "human_reviewed_by": row.get("human_reviewed_by", ""),
                 "label": row.get("label", ""),
                 "quality": row.get("quality", ""),
                 "snr": row.get("snr", ""),
@@ -540,6 +647,32 @@ def update_review(
     _write_csv(path, rows)
 
 
+def save_msa_mapping(
+    video_id: str,
+    segment_id: str,
+    msa_text: str,
+    model_id: str,
+    metadata_dir: Path = METADATA_DIR,
+) -> None:
+    """Store an MSA suggestion for a saved, human-reviewed final transcript."""
+    if not clean_text(msa_text):
+        raise ValueError("Gemma returned an empty MSA suggestion; nothing was saved.")
+    path = csv_path(video_id, metadata_dir)
+    rows = _read_csv(path)
+    for row in rows:
+        if row.get("segment_id") != segment_id:
+            continue
+        if row.get("review_status") not in ("accepted", "corrected") or not row.get("human_reviewed_by"):
+            raise ValueError("Save a human review decision before generating an MSA suggestion.")
+        if not clean_text(row.get("final_transcript")):
+            raise ValueError("The reviewed final transcript is empty.")
+        row["gemma_msa_text"] = clean_text(msa_text) or ""
+        row["gemma_msa_model"] = model_id
+        _write_csv(path, rows)
+        return
+    raise KeyError(f"Segment {segment_id} was not found in {path.name}")
+
+
 def save_asr_results(
     video_id: str,
     segment_id: str,
@@ -557,6 +690,17 @@ def save_asr_results(
         "asr_a_language": "model_A_language",
         "asr_b_text": "model_B_transcript",
         "asr_b_language": "model_B_language",
+        "asr_c_text": "model_C_transcript",
+        "asr_c_language": "model_C_language",
+        "asr_d_text": "model_D_transcript",
+        "asr_d_language": "model_D_language",
+        "asr_d_engine": "model_D_engine",
+        "asr_e_text": "model_E_transcript",
+        "asr_e_language": "model_E_language",
+        "asr_e_engine": "model_E_engine",
+        "asr_f_text": "model_F_transcript",
+        "asr_f_language": "model_F_language",
+        "asr_f_engine": "model_F_engine",
     }
     updates = {
         target: clean_text(results[source]) or ""
@@ -596,6 +740,65 @@ def save_asr_results(
         _write_csv(path, rows)
         return
 
+    raise KeyError(f"Segment {segment_id} was not found in {path.name}")
+
+
+def save_speaker_turns(
+    video_id: str,
+    segment_id: str,
+    speaker_turns: Sequence[Dict[str, Any]],
+    reviewer: str,
+    metadata_dir: Path = METADATA_DIR,
+) -> None:
+    """Save human-corrected speaker turns without changing transcript review status."""
+    reviewer = clean_text(reviewer)
+    if not reviewer:
+        raise ValueError("Enter your name before saving speaker-turn corrections.")
+
+    normalized = []
+    for source in speaker_turns:
+        start = round(float(source.get("start_sec", 0.0)), 3)
+        end = round(float(source.get("end_sec", 0.0)), 3)
+        if end < start:
+            raise ValueError("Speaker-turn end time cannot precede its start time.")
+        normalized.append({
+            "turn_id": clean_text(source.get("turn_id")) or "",
+            "start_sec": start,
+            "end_sec": end,
+            "start_in_clip_sec": round(float(source.get("start_in_clip_sec", 0.0)), 3),
+            "end_in_clip_sec": round(float(source.get("end_in_clip_sec", 0.0)), 3),
+            "speaker_id": clean_text(source.get("speaker_id")) or "unknown",
+            "text": clean_text(source.get("text")) or "",
+            "overlaps_other_speaker": bool(source.get("overlaps_other_speaker", False)),
+            "transcription_engine": clean_text(source.get("transcription_engine")) or "",
+            "transcription_language": clean_text(source.get("transcription_language")) or "",
+        })
+
+    path = csv_path(video_id, metadata_dir)
+    rows = _read_csv(path)
+    for row in rows:
+        if row.get("segment_id") != segment_id:
+            continue
+        before = row.get("speaker_turns_json", "")
+        row["speaker_turns_json"] = json.dumps(normalized, ensure_ascii=False)
+        row["speaker_reviewed_by"] = reviewer
+        stamp = datetime.now(timezone.utc).isoformat()
+        try:
+            history = json.loads(row.get("change_log") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            history = []
+        history.append({
+            "changed_at": stamp,
+            "changed_by": reviewer,
+            "operation": "speaker_turn_review",
+            "before": {"speaker_turns_json": before},
+            "after": {"speaker_turns_json": row["speaker_turns_json"]},
+        })
+        row["changed_by"] = reviewer
+        row["changed_at"] = stamp
+        row["change_log"] = json.dumps(history, ensure_ascii=False)
+        _write_csv(path, rows)
+        return
     raise KeyError(f"Segment {segment_id} was not found in {path.name}")
 
 
@@ -646,6 +849,10 @@ def _append_manual_row(
         ),
         "model_A_transcript": "",
         "model_B_transcript": "",
+        "model_C_transcript": "",
+        "model_D_transcript": "",
+        "model_E_transcript": "",
+        "model_F_transcript": "",
         "final_transcript": "",
         "status": "human_choice",
         "review_status": "pending",

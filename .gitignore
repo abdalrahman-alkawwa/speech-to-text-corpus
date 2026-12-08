@@ -1,6 +1,7 @@
 
 # Python environments
 .venv/
+.venv-*/
 venv/
 env/
 
@@ -16,6 +17,7 @@ __pycache__/
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # Audio datasets - do not upload raw recordings
 data/raw/
@@ -33,3 +35,4 @@ metadata/
 
 # Local cache
 .cache/
+speakers/registry.json
