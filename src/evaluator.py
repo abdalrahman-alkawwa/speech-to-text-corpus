@@ -25,11 +25,9 @@ How "different words" is counted
   as the same word.  Set --near-ratio 0 to require exact words.
 * CER is symmetric too (character edits / the longer text).
 
-A clip is NOT accepted, even when the engines agree, if a warning sign is present (agreement
-is not proof). Warning signs: region "mixed"/"music", a flagged cut, engine B text missing,
-language mismatch, unknown-language Latin/digits in engine A's text, Whisper compression_ratio > 2.4 or
-avg_logprob < -1.0, WADA SNR below min_snr_db.  Engine A text empty or Whisper
-no_speech_prob > 0.6 makes a clip "difficult".
+A clip's transcript status is based on transcript availability, language compatibility, and
+the A/B transcript difference. Audio and model-quality warnings are recorded separately in
+quality_flags; they do not by themselves change transcript status or force transcript review.
 
 All numbers are starting values to TUNE: the summary shows how the labels would change under
 other settings, and src/engine_report.py measures how accurate the "accepted" clips really are
@@ -66,7 +64,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.normalizer import normalize_with_flags
 
 METADATA_DIR = PROJECT_ROOT / "metadata"
-TRIAGE_VERSION = "triage_v4_language_aware"
+TRIAGE_VERSION = "triage_v5_separate_quality"
 AUTO_LANGUAGE_REVIEW_THRESHOLD = 0.70
 MIN_NEAR_LENGTH = 5                      # words shorter than this must match exactly
 
@@ -226,6 +224,7 @@ def triage_clip(
 
     difficult: List[str] = []
     review: List[str] = []
+    quality_flags: List[str] = []
     result: Dict[str, Any] = {"asr_a_eval_text": text_a, "asr_b_eval_text": text_b,
                               "n_words_max": None, "diff_words": None, "diff_words_strict": None,
                               "diff_ratio": None, "allowed_diff_words": None, "cer_sym": None,
@@ -236,20 +235,20 @@ def triage_clip(
         difficult.append("engine_a_empty")
     no_speech = rec.get("asr_a_no_speech_prob")
     if no_speech is not None and no_speech > cfg.max_no_speech_prob:
-        difficult.append("no_speech_prob_high")
+        quality_flags.append("no_speech_prob_high")
     compression = rec.get("asr_a_compression_ratio")
     if compression is not None and compression > cfg.max_compression_ratio:
-        review.append("compression_ratio_high")
+        quality_flags.append("compression_ratio_high")
     logprob = rec.get("asr_a_avg_logprob")
     if logprob is not None and logprob < cfg.min_avg_logprob:
-        review.append("avg_logprob_low")
+        quality_flags.append("avg_logprob_low")
     language_probability = rec.get("asr_a_language_probability")
     if (
         rec.get("asr_a_language_mode") == "auto"
         and language_probability is not None
         and language_probability < AUTO_LANGUAGE_REVIEW_THRESHOLD
     ):
-        review.append("language_detection_uncertain")
+        quality_flags.append("language_detection_uncertain")
 
     # --- agreement between the engines ---
     if text_b is None:
@@ -285,11 +284,11 @@ def triage_clip(
 
     # --- context: where the clip came from ---
     if region_label in ("mixed", "music"):
-        review.append(f"region_{region_label}")
+        quality_flags.append(f"region_{region_label}")
     if boundary_check == "flagged_manual_review":
-        review.append("boundary_flagged")
+        quality_flags.append("boundary_flagged")
     if snr_wada_db is not None and cfg.min_snr_db is not None and snr_wada_db < cfg.min_snr_db:
-        review.append("low_snr")
+        quality_flags.append("low_snr")
     # Flags describe engine A's text, the one reviewers start from.  Engine B may use another
     # convention (for example English words in Latin letters); that already shows up in the difference.
     known_language = bool(language_a or language_b)
@@ -297,10 +296,15 @@ def triage_clip(
         if flag != "empty":
             if known_language and flag in ("latin_text", "digits_left"):
                 continue
-            review.append(f"norm_{flag}")
+            quality_flags.append(f"norm_{flag}")
 
     label = "difficult" if difficult else ("review_needed" if review else "accepted")
-    result.update({"triage_label": label, "triage_reasons": difficult + review})
+    result.update({
+        "triage_label": label,
+        "triage_reasons": difficult + review,
+        "quality_flags": sorted(set(quality_flags)),
+        "quality_status": "flagged" if quality_flags else "clear",
+    })
     return result
 
 
@@ -309,9 +313,12 @@ def summarize(records: List[Dict[str, Any]], cfg: TriageConfig) -> Dict[str, Any
     labels = [r["triage_label"] for r in records]
     ratios = sorted(r["diff_ratio"] for r in records if r.get("diff_ratio") is not None)
     reasons: Dict[str, int] = {}
+    quality_reasons: Dict[str, int] = {}
     for r in records:
         for reason in r["triage_reasons"]:
             reasons[reason] = reasons.get(reason, 0) + 1
+        for reason in r.get("quality_flags", []):
+            quality_reasons[reason] = quality_reasons.get(reason, 0) + 1
 
     def quantile(q: float) -> Optional[float]:
         return None if not ratios else round(ratios[min(len(ratios) - 1, int(q * len(ratios)))], 4)
@@ -337,6 +344,7 @@ def summarize(records: List[Dict[str, Any]], cfg: TriageConfig) -> Dict[str, Any
                              "p90": quantile(0.9),
                              "mean": None if not ratios else round(statistics.mean(ratios), 4)},
         "reasons": dict(sorted(reasons.items(), key=lambda kv: -kv[1])),
+        "quality_flags": dict(sorted(quality_reasons.items(), key=lambda kv: -kv[1])),
         "agreement_only_sensitivity": sensitivity,
     }
 

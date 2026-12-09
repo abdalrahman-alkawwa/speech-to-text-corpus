@@ -738,11 +738,19 @@ def _render_review():
         reviewer = st.text_input(
             "Your name (saved with changes)", key="reviewer_name"
         ).strip()
+        review_route = st.radio(
+            "Review route",
+            ["Transcript issues", "Audio quality checks", "All flagged"],
+            key="review_route",
+            on_change=_reset_review_position,
+            help="Transcript status and audio or model quality warnings are tracked separately.",
+        )
         shown_triage = st.multiselect(
-            "Triage groups", TRIAGE_LABELS,
+            "Transcript statuses", TRIAGE_LABELS,
             default=["difficult", "human_choice", "review_needed"],
             key="review_triage",
             on_change=_reset_review_position,
+            disabled=review_route != "Transcript issues",
         )
         show_status = st.radio(
             "Review queue", ["Pending only", "All segments"],
@@ -772,15 +780,36 @@ def _render_review():
         "Recording order": "recording",
         "Random spot-check": "random",
     }[order]
+    queue_labels = shown_triage or None
+    queue_statuses = ("pending",) if show_status == "Pending only" else None
+    if review_route == "Audio quality checks":
+        queue_labels = TRIAGE_LABELS
+        # Quality checks are an independent audit route and must include transcripts
+        # that were automatically accepted by the transcript comparison.
+        queue_statuses = None
+    elif review_route == "All flagged":
+        queue_labels = TRIAGE_LABELS
+        queue_statuses = None
     queue = rs.build_queue(
         clips,
         decisions,
-        labels=shown_triage or None,
-        statuses=("pending",) if show_status == "Pending only" else None,
+        labels=queue_labels,
+        statuses=queue_statuses,
         order=order_key,
         seed=1,
     )
-    reason_values = {reason for item in clips for reason in _triage_reasons(item)}
+    if review_route == "Audio quality checks":
+        queue = [item for item in queue if item.get("quality_flags")]
+    elif review_route == "All flagged":
+        queue = [
+            item for item in queue
+            if (item.get("triage_label") or "review_needed") != "accepted"
+            or item.get("quality_flags")
+        ]
+    reason_values = {
+        reason for item in clips
+        for reason in (_triage_reasons(item) + list(item.get("quality_flags") or []))
+    }
     selected_reasons = st.multiselect(
         "Filter by review reason",
         sorted(reason_values),
@@ -792,7 +821,9 @@ def _render_review():
         selected_reason_set = set(selected_reasons)
         queue = [
             item for item in queue
-            if selected_reason_set.intersection(_triage_reasons(item))
+            if selected_reason_set.intersection(
+                _triage_reasons(item) + list(item.get("quality_flags") or [])
+            )
         ]
     if review_search:
         queue = [
@@ -1155,7 +1186,12 @@ def _render_review():
     triage = clip.get("triage_label") or "review_needed"
     info, transcripts = st.columns([1, 2])
     with info:
-        st.markdown(f"**Triage:** {triage}")
+        st.markdown(f"**Transcript status:** {triage}")
+        quality_flags = clip.get("quality_flags") or []
+        st.markdown(
+            "**Audio / model quality:** "
+            + ("warning" if quality_flags else "no warning")
+        )
         st.markdown(f"**Current review status:** {rs.status_of(decisions.get(sid))}")
         if clip.get("wer") is not None:
             st.caption(f"Model disagreement · WER {clip['wer']:.3f} · CER {clip.get('cer', 0):.3f}")
@@ -1171,7 +1207,11 @@ def _render_review():
             f"{clip.get('boundary_check') or 'not recorded'}"
         )
         st.markdown(
-            "**Review reasons**<br>" + _reason_badges(clip.get("triage_reasons")),
+            "**Transcript reasons**<br>" + _reason_badges(clip.get("triage_reasons")),
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            "**Quality flags**<br>" + _reason_badges(quality_flags),
             unsafe_allow_html=True,
         )
     with transcripts:
