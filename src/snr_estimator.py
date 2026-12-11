@@ -1,7 +1,7 @@
 """
 Stage 6: Dual-method Signal-to-Noise Ratio (SNR) estimation.
 
-Every 8-12 s segment in ``data/segments/`` is tagged with two independent SNR
+Every segment in ``data/segments/`` is tagged with two independent SNR
 estimates so the corpus can later be stratified by acoustic quality:
 
 1. ``snr_wada_db``      - WADA-SNR (Kim & Stern, 2008). *Blind*: needs no

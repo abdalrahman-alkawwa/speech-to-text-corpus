@@ -44,6 +44,14 @@ CSV_COLUMNS = [
     "model_F_transcript",
     "model_F_language",
     "model_F_engine",
+    "vote_text",
+    "vote_status",
+    "vote_model_count",
+    "vote_models_json",
+    "vote_word_slots_json",
+    "vote_reasons_json",
+    "quality_flags_json",
+    "normalization_flags_json",
     "speaker_turns_json",
     "speaker_reviewed_by",
     "gemma_msa_text",
@@ -52,6 +60,9 @@ CSV_COLUMNS = [
     "human_reviewed_by",
     "status",
     "review_status",
+    "quality_check_status",
+    "quality_checked_by",
+    "quality_checked_at",
     "automatic_status",
     "segment_id",
     "audio_file",
@@ -62,7 +73,7 @@ CSV_COLUMNS = [
 
 STATUSES = ("pending", "accepted", "corrected", "rejected")
 CORPUS_STATUSES = ("accepted", "human_choice", "difficult", "deleted")
-TRIAGE_ORDER = {"difficult": 0, "human_choice": 1, "review_needed": 1, "accepted": 2}
+VOTE_ORDER = {"insufficient_models": 0, "needs_review": 1, "accepted": 2}
 SNR_CLEAN_THRESHOLD_DB = 20.0
 
 
@@ -75,6 +86,22 @@ def clean_text(text: Optional[str]) -> Optional[str]:
 
 
 _clean = clean_text
+
+
+def _separate_flag_types(record: Dict[str, Any]) -> tuple[List[str], List[str]]:
+    """Separate legacy normalization warnings from audio/model quality flags."""
+    quality = record.get("quality_flags") or []
+    normalization = record.get("normalization_flags") or []
+    if isinstance(quality, str):
+        quality = [quality]
+    if isinstance(normalization, str):
+        normalization = [normalization]
+    audio_flags = [str(flag) for flag in quality if not str(flag).startswith("norm_")]
+    normalization_flags = [str(flag) for flag in normalization]
+    normalization_flags.extend(
+        str(flag) for flag in quality if str(flag).startswith("norm_")
+    )
+    return sorted(set(audio_flags)), sorted(set(normalization_flags))
 
 
 def _load_json(path: Path) -> Any:
@@ -96,7 +123,7 @@ def _initial_status(record: Dict[str, Any]) -> str:
     annotation_status = record.get("annotation_status")
     automatic_status = record.get("automatic_status")
 
-    if record.get("triage_label") == "accepted":
+    if record.get("vote_status") == "accepted":
         return "accepted"
 
     if annotation_status == "not_required" and automatic_status == "accepted":
@@ -108,13 +135,37 @@ def _initial_status(record: Dict[str, Any]) -> str:
     return "pending"
 
 
-def _corpus_status(triage_label: Optional[str]) -> str:
-    """Map evaluator triage labels to the project CSV's three outcomes."""
-    if triage_label == "accepted":
+def _corpus_status(vote_status: Optional[str]) -> str:
+    """Map voting outcomes to the project CSV's corpus statuses."""
+    if vote_status == "accepted":
         return "accepted"
-    if triage_label in ("human_choice", "review_needed"):
+    if vote_status == "needs_review":
         return "human_choice"
     return "difficult"
+
+
+def _refresh_vote_fields(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute the vote from the latest model text in a CSV row."""
+    from src.voter import vote_record
+
+    vote_input: Dict[str, Any] = {}
+    for letter in "abcdef":
+        model = letter.upper()
+        vote_input[f"asr_{letter}_text"] = row.get(f"model_{model}_transcript")
+        vote_input[f"asr_{letter}_language"] = row.get(f"model_{model}_language")
+        engine_field = f"model_{model}_engine"
+        if engine_field in row:
+            vote_input[f"asr_{letter}_engine"] = row.get(engine_field)
+    vote = vote_record(vote_input)
+    row.update({
+        "vote_text": vote["vote_text"],
+        "vote_status": vote["vote_status"],
+        "vote_model_count": vote["vote_model_count"],
+        "vote_models_json": json.dumps(vote["vote_models"], ensure_ascii=False),
+        "vote_word_slots_json": json.dumps(vote["vote_word_slots"], ensure_ascii=False),
+        "vote_reasons_json": json.dumps(vote["vote_reasons"], ensure_ascii=False),
+    })
+    return vote
 
 
 def _write_csv(path: Path, rows: List[Dict[str, Any]]) -> None:
@@ -183,6 +234,7 @@ def ensure_csv(
 
     for record in transcripts:
         sid = record["segment_id"]
+        audio_quality_flags, transcript_normalization_flags = _separate_flag_types(record)
         previous = old_rows.get(sid, {})
         has_model_transcript = bool(
             clean_text(record.get("asr_a_text"))
@@ -242,19 +294,30 @@ def ensure_csv(
             "model_F_transcript": record.get("asr_f_text", ""),
             "model_F_language": record.get("asr_f_language", ""),
             "model_F_engine": record.get("asr_f_engine", ""),
+            "vote_text": record.get("vote_text", ""),
+            "vote_status": record.get("vote_status", "insufficient_models"),
+            "vote_model_count": record.get("vote_model_count", 0),
+            "vote_models_json": json.dumps(record.get("vote_models", []), ensure_ascii=False),
+            "vote_word_slots_json": json.dumps(record.get("vote_word_slots", []), ensure_ascii=False),
+            "vote_reasons_json": json.dumps(record.get("vote_reasons", []), ensure_ascii=False),
+            "quality_flags_json": json.dumps(audio_quality_flags, ensure_ascii=False),
+            "normalization_flags_json": json.dumps(transcript_normalization_flags, ensure_ascii=False),
             "speaker_turns_json": json.dumps(record.get("speaker_turns", []), ensure_ascii=False),
             "speaker_reviewed_by": "",
             "gemma_msa_text": record.get("gemma_msa_text", ""),
             "gemma_msa_model": record.get("gemma_msa_model", ""),
-            "final_transcript": (
-                record.get("asr_b_text", "")
-                if _corpus_status(record.get("triage_label")) == "accepted"
-                else record.get("final_transcript", "")
-            ),
+            # The automatic transcript contains only words with at least three
+            # matching votes. A reviewer fills the unresolved gaps before accepting.
+            "final_transcript": record.get("vote_text", ""),
             "human_reviewed_by": "",
-            "status": _corpus_status(record.get("triage_label")),
+            "status": _corpus_status(record.get("vote_status")),
             "review_status": _initial_status(record),
-            "automatic_status": _corpus_status(record.get("triage_label")),
+            "quality_check_status": (
+                "pending" if audio_quality_flags else "not_required"
+            ),
+            "quality_checked_by": "",
+            "quality_checked_at": "",
+            "automatic_status": _corpus_status(record.get("vote_status")),
             "segment_id": sid,
             "audio_file": record.get("audio_path") or segment.get("audio_path", ""),
             "changed_by": "",
@@ -262,8 +325,25 @@ def ensure_csv(
             "change_log": "[]",
         }
 
+        has_human_decision = False
         # Preserve fields that a reviewer may already have edited.
         if previous:
+            try:
+                previous_quality_flags = json.loads(
+                    previous.get("quality_flags_json") or "null"
+                )
+            except (TypeError, json.JSONDecodeError):
+                previous_quality_flags = None
+            if previous_quality_flags is None:
+                previous_quality_flags = _separate_flag_types({
+                    "quality_flags": previous.get("quality_flags", []),
+                    "normalization_flags": [],
+                })[0]
+            previous_quality_flags = sorted(set(
+                str(flag) for flag in (previous_quality_flags or [])
+                if not str(flag).startswith("norm_")
+            ))
+            same_quality_flags = previous_quality_flags == audio_quality_flags
             prior_workflow = previous.get("review_status") or previous.get("status", "")
             if prior_workflow not in STATUSES and prior_workflow != "deleted":
                 prior_workflow = (
@@ -271,7 +351,13 @@ def ensure_csv(
                     else _initial_status(record)
                 )
             prior_corpus = previous.get("status", "")
-            has_human_decision = bool(previous.get("changed_by")) or prior_workflow in ("corrected", "rejected")
+            has_human_decision = (
+                prior_workflow in ("corrected", "rejected")
+                or (
+                    prior_workflow == "accepted"
+                    and bool(previous.get("human_reviewed_by"))
+                )
+            )
             if prior_workflow == "deleted" or prior_corpus == "deleted":
                 row["review_status"] = "deleted"
                 row["status"] = "deleted"
@@ -296,19 +382,37 @@ def ensure_csv(
                 "model_F_engine",
                 "speaker_turns_json", "speaker_reviewed_by",
                 "changed_by", "changed_at", "change_log", "gemma_msa_text", "gemma_msa_model",
-                "human_reviewed_by",
+                "human_reviewed_by", "quality_check_status", "quality_checked_by",
+                "quality_checked_at",
             ):
                 if field in previous:
-                    if (
-                        field == "final_transcript"
-                        and not has_human_decision
-                        and row["automatic_status"] == "accepted"
-                    ):
-                        # Keep automatic acceptance consistent with the
-                        # selected Engine B transcript, including older CSVs
-                        # that were initialized from Engine A.
+                    if field in ("quality_check_status", "quality_checked_by", "quality_checked_at") and not same_quality_flags:
+                        continue
+                    if field in (
+                        "model_C_transcript", "model_C_language",
+                        "model_D_transcript", "model_D_language", "model_D_engine",
+                        "model_E_transcript", "model_E_language", "model_E_engine",
+                        "model_F_transcript", "model_F_language", "model_F_engine",
+                    ) and not clean_text(previous.get(field)):
+                        # A blank cell from an older CSV must not erase an
+                        # optional model result newly written to the transcript JSON.
+                        continue
+                    if field == "final_transcript" and not has_human_decision:
+                        # Refresh the auto-generated transcript, including its
+                        # partial form when some word slots have fewer than 3 votes.
                         continue
                     row[field] = previous[field]
+
+        vote = _refresh_vote_fields(row)
+        if not audio_quality_flags:
+            row["quality_check_status"] = "not_required"
+        elif row.get("quality_check_status") != "checked":
+            row["quality_check_status"] = "pending"
+        row["automatic_status"] = _corpus_status(vote["vote_status"])
+        if not has_human_decision:
+            row["status"] = row["automatic_status"]
+            row["review_status"] = _initial_status({"vote_status": vote["vote_status"]})
+            row["final_transcript"] = vote["vote_text"]
 
         new_rows.append(row)
 
@@ -404,6 +508,54 @@ def load_clips(
         clip["asr_f_text"] = row.get("model_F_transcript") or clip.get("asr_f_text", "")
         clip["asr_f_language"] = row.get("model_F_language") or clip.get("asr_f_language")
         clip["asr_f_engine"] = row.get("model_F_engine") or clip.get("asr_f_engine")
+        clip["vote_text"] = row.get("vote_text") or clip.get("vote_text", "")
+        clip["vote_status"] = row.get("vote_status") or clip.get("vote_status", "insufficient_models")
+        clip["vote_model_count"] = _as_float(row.get("vote_model_count")) or clip.get("vote_model_count", 0)
+        for field, csv_field in (
+            ("vote_models", "vote_models_json"),
+            ("vote_word_slots", "vote_word_slots_json"),
+            ("vote_reasons", "vote_reasons_json"),
+        ):
+            try:
+                clip[field] = json.loads(
+                    row.get(csv_field)
+                    or json.dumps(clip.get(field, []), ensure_ascii=False)
+                )
+            except (TypeError, json.JSONDecodeError):
+                clip[field] = clip.get(field, []) or []
+        clip["vote_unresolved_words"] = sum(
+            not slot.get("resolved", False)
+            for slot in clip.get("vote_word_slots", [])
+        )
+        try:
+            saved_quality_flags = json.loads(row.get("quality_flags_json") or "null")
+        except (TypeError, json.JSONDecodeError):
+            saved_quality_flags = None
+        try:
+            saved_normalization_flags = json.loads(row.get("normalization_flags_json") or "null")
+        except (TypeError, json.JSONDecodeError):
+            saved_normalization_flags = None
+        fallback_quality_flags, fallback_normalization_flags = _separate_flag_types(transcript)
+        if saved_quality_flags is None:
+            clip["quality_flags"] = fallback_quality_flags
+        else:
+            clip["quality_flags"] = [
+                str(flag) for flag in (saved_quality_flags or [])
+                if not str(flag).startswith("norm_")
+            ]
+        if saved_normalization_flags is None:
+            clip["normalization_flags"] = fallback_normalization_flags
+        else:
+            clip["normalization_flags"] = sorted(set(
+                [str(flag) for flag in (saved_normalization_flags or [])]
+                + [str(flag) for flag in (saved_quality_flags or []) if str(flag).startswith("norm_")]
+                + fallback_normalization_flags
+            ))
+        clip["quality_check_status"] = row.get("quality_check_status") or (
+            "pending" if clip.get("quality_flags") else "not_required"
+        )
+        if not clip.get("quality_flags"):
+            clip["quality_check_status"] = "not_required"
         try:
             clip["speaker_turns"] = json.loads(
                 row.get("speaker_turns_json")
@@ -443,6 +595,7 @@ def load_clips(
                 continue
 
             transcript = transcript_by_id.get(sid, {})
+            audio_quality_flags, transcript_normalization_flags = _separate_flag_types(transcript)
             clip = dict(transcript)
             clip.update(segment)
             start = segment.get("start_sec", transcript.get("start_sec", ""))
@@ -459,7 +612,12 @@ def load_clips(
                 "audio_path": audio_path,
                 "audio_abspath": str(Path(root) / audio_path) if audio_path else None,
                 "review_status": _initial_status(transcript),
-                "status": _corpus_status(transcript.get("triage_label")),
+                "status": _corpus_status(transcript.get("vote_status")),
+                "quality_check_status": (
+                    "pending" if audio_quality_flags else "not_required"
+                ),
+                "quality_flags": audio_quality_flags,
+                "normalization_flags": transcript_normalization_flags,
                 "speaker_turns": segment.get("speaker_turns", transcript.get("speaker_turns", [])),
             })
             if clip["start_sec"] is not None and clip["end_sec"] is not None:
@@ -647,6 +805,61 @@ def update_review(
     _write_csv(path, rows)
 
 
+def save_quality_check(
+    video_id: str,
+    segment_id: str,
+    status: str,
+    quality: Optional[str],
+    reviewer: str,
+    metadata_dir: Path = METADATA_DIR,
+) -> None:
+    """Record an audio-quality check without changing transcript review state."""
+    if status not in ("pending", "checked"):
+        raise ValueError("Quality check status must be 'pending' or 'checked'.")
+    reviewer = clean_text(reviewer)
+    if not reviewer:
+        raise ValueError("Enter your name before saving a quality check.")
+
+    path = csv_path(video_id, metadata_dir)
+    if not path.exists():
+        ensure_csv(video_id, metadata_dir)
+    rows = _read_csv(path)
+    for row in rows:
+        if row.get("segment_id") != segment_id:
+            continue
+        before = {
+            "quality": row.get("quality", ""),
+            "quality_check_status": row.get("quality_check_status", "pending"),
+        }
+        if quality is not None:
+            row["quality"] = clean_text(quality) or ""
+        row["quality_check_status"] = status
+        row["quality_checked_by"] = reviewer if status == "checked" else ""
+        row["quality_checked_at"] = (
+            datetime.now(timezone.utc).isoformat() if status == "checked" else ""
+        )
+        after = {
+            "quality": row.get("quality", ""),
+            "quality_check_status": row["quality_check_status"],
+        }
+        stamp = datetime.now(timezone.utc).isoformat()
+        try:
+            history = json.loads(row.get("change_log") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            history = []
+        history.append({
+            "changed_at": stamp,
+            "changed_by": reviewer,
+            "operation": "quality_check",
+            "before": before,
+            "after": after,
+        })
+        row["change_log"] = json.dumps(history, ensure_ascii=False)
+        _write_csv(path, rows)
+        return
+    raise KeyError(f"Segment {segment_id} was not found in {path.name}")
+
+
 def save_msa_mapping(
     video_id: str,
     segment_id: str,
@@ -722,6 +935,20 @@ def save_asr_results(
         before = {field: row.get(field, "") for field in updates}
         row.update(updates)
         after = {field: row.get(field, "") for field in updates}
+        vote = _refresh_vote_fields(row)
+        row["automatic_status"] = _corpus_status(vote["vote_status"])
+        prior_review_status = row.get("review_status") or "pending"
+        has_human_decision = (
+            prior_review_status in ("corrected", "rejected")
+            or (
+                prior_review_status == "accepted"
+                and bool(row.get("human_reviewed_by"))
+            )
+        )
+        if not has_human_decision:
+            row["status"] = row["automatic_status"]
+            row["review_status"] = _initial_status({"vote_status": vote["vote_status"]})
+            row["final_transcript"] = vote["vote_text"]
         stamp = datetime.now(timezone.utc).isoformat()
         try:
             history = json.loads(row.get("change_log") or "[]")
@@ -1006,22 +1233,22 @@ def build_queue(
     seed: int = 0,
 ) -> List[Dict[str, Any]]:
     """
-    Filter clips by triage label and CSV review status.
+    Filter clips by vote status and CSV review status.
 
     order:
-        priority  - difficult first, then highest WER
+        priority  - insufficient models and unresolved votes first
         recording - segment ID order
         random    - deterministic shuffle
     """
     selected = []
 
     for clip in clips:
-        triage_label = clip.get("triage_label") or "review_needed"
+        vote_status = clip.get("vote_status") or "insufficient_models"
 
         if status_of(decisions.get(clip["segment_id"])) == "deleted":
             continue
 
-        if labels is not None and triage_label not in labels:
+        if labels is not None and vote_status not in labels:
             continue
 
         if statuses is not None:
@@ -1049,11 +1276,13 @@ def build_queue(
         raise ValueError('order must be "priority", "recording" or "random"')
 
     def priority(clip: Dict[str, Any]):
-        triage_label = clip.get("triage_label") or "review_needed"
-        wer = clip.get("wer")
+        vote_status = clip.get("vote_status") or "insufficient_models"
+        unresolved = clip.get("vote_unresolved_words") or sum(
+            not slot.get("resolved", False) for slot in clip.get("vote_word_slots", [])
+        )
         return (
-            TRIAGE_ORDER.get(triage_label, 1),
-            -(wer if wer is not None else -1.0),
+            VOTE_ORDER.get(vote_status, 0),
+            -unresolved,
             clip["segment_id"],
         )
 
@@ -1064,8 +1293,8 @@ def starting_text(
     clip: Dict[str, Any],
     decision: Optional[Dict[str, Any]],
 ) -> str:
-    """Prefer a previously saved final transcript, otherwise start with Engine A."""
+    """Prefer a saved human transcript, then the vote proposal, then Engine A."""
     if decision is not None and decision.get("final_transcript"):
         return decision["final_transcript"]
 
-    return clip.get("asr_a_text") or clip.get("asr_b_text") or ""
+    return clip.get("vote_text") or clip.get("asr_a_text") or clip.get("asr_b_text") or ""

@@ -980,6 +980,7 @@ def _transcribe_video_optional(
             )
             continue
         record.update(result)
+        record.pop(f"asr_{engine_letter}_error", None)
         processed += 1
         # Save each response immediately so an API timeout or quota error never
         # discards completed comparison transcripts.

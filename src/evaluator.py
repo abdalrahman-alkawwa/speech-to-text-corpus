@@ -160,33 +160,6 @@ def compute_wer_cer(ref: Optional[str], hyp: Optional[str]) -> Tuple[Optional[fl
     return _edit_distance(ref.split(), hyp.split()) / len(ref.split()), _edit_distance(ref, hyp) / len(ref)
 
 
-def canonicalize_arabic_waw_spacing(text: Optional[str]) -> Optional[str]:
-    """Join a standalone Arabic conjunction و to the following word for comparison.
-
-    ASR systems differ in whether they emit the conjunction attached ("ومصر")
-    or as a separate token ("و مصر"). This comparison-only rule gives both
-    spellings one form without changing either saved raw transcript.
-    """
-    if text is None:
-        return None
-    words = text.split()
-    canonical = []
-    index = 0
-    while index < len(words):
-        next_is_arabic = (
-            index + 1 < len(words)
-            and words[index + 1]
-            and "\u0600" <= words[index + 1][0] <= "\u06ff"
-        )
-        if words[index] == "و" and next_is_arabic:
-            canonical.append("و" + words[index + 1])
-            index += 2
-        else:
-            canonical.append(words[index])
-            index += 1
-    return " ".join(canonical)
-
-
 # --------------------------------------------------------------------------- #
 # Triage
 # --------------------------------------------------------------------------- #
@@ -219,12 +192,10 @@ def triage_clip(
         raw_b if raw_b is not None else rec.get("asr_b_text_norm"),
         language=language_b,
     )
-    text_a = canonicalize_arabic_waw_spacing(text_a)
-    text_b = canonicalize_arabic_waw_spacing(text_b)
-
     difficult: List[str] = []
     review: List[str] = []
     quality_flags: List[str] = []
+    normalization_flags: List[str] = []
     result: Dict[str, Any] = {"asr_a_eval_text": text_a, "asr_b_eval_text": text_b,
                               "n_words_max": None, "diff_words": None, "diff_words_strict": None,
                               "diff_ratio": None, "allowed_diff_words": None, "cer_sym": None,
@@ -296,13 +267,14 @@ def triage_clip(
         if flag != "empty":
             if known_language and flag in ("latin_text", "digits_left"):
                 continue
-            quality_flags.append(f"norm_{flag}")
+            normalization_flags.append(f"norm_{flag}")
 
     label = "difficult" if difficult else ("review_needed" if review else "accepted")
     result.update({
         "triage_label": label,
         "triage_reasons": difficult + review,
         "quality_flags": sorted(set(quality_flags)),
+        "normalization_flags": sorted(set(normalization_flags)),
         "quality_status": "flagged" if quality_flags else "clear",
     })
     return result
@@ -368,8 +340,9 @@ def evaluate_video(
     video_id: str,
     metadata_dir: Path = METADATA_DIR,
     cfg: Optional[TriageConfig] = None,
+    include_transcript_triage: bool = True,
 ) -> Dict[str, Any]:
-    """Evaluate every clip of one video; update its transcripts file; return the summary."""
+    """Evaluate ASR comparison and quality signals; optionally emit legacy A/B triage."""
     cfg = cfg or TriageConfig()
     metadata_dir = Path(metadata_dir)
     path = metadata_dir / f"{video_id}_transcripts.json"
@@ -385,18 +358,40 @@ def evaluate_video(
 
     for rec in records:
         seg = manifest.get(rec["segment_id"], {})
-        rec.update(triage_clip(
+        evaluated = triage_clip(
             rec, cfg,
             region_label=seg.get("region_label"),
             boundary_check=seg.get("boundary_check"),
             snr_wada_db=snr.get(rec["segment_id"], {}).get("snr_wada_db"),
-        ))
-        rec["triage_version"] = TRIAGE_VERSION
+        )
+        if not include_transcript_triage:
+            for field in ("triage_label", "triage_reasons"):
+                evaluated.pop(field, None)
+                rec.pop(field, None)
+            rec.pop("triage_version", None)
+            rec["quality_eval_version"] = TRIAGE_VERSION
+        else:
+            rec["triage_version"] = TRIAGE_VERSION
+        rec.update(evaluated)
 
-    summary = summarize(records, cfg)
-    summary["video_id"] = video_id
+    if include_transcript_triage:
+        summary = summarize(records, cfg)
+        summary["video_id"] = video_id
+        summary_path = metadata_dir / f"{video_id}_triage_summary.json"
+    else:
+        quality_reasons: Dict[str, int] = {}
+        for record in records:
+            for reason in record.get("quality_flags", []):
+                quality_reasons[reason] = quality_reasons.get(reason, 0) + 1
+        summary = {
+            "quality_eval_version": TRIAGE_VERSION,
+            "video_id": video_id,
+            "segments": len(records),
+            "quality_flags": dict(sorted(quality_reasons.items(), key=lambda item: -item[1])),
+        }
+        summary_path = metadata_dir / f"{video_id}_quality_summary.json"
     _save_json(path, records)
-    _save_json(metadata_dir / f"{video_id}_triage_summary.json", summary)
+    _save_json(summary_path, summary)
     return summary
 
 

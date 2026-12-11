@@ -1,5 +1,6 @@
 # wer_app.py  --  pip install pandas jiwer   (tkinter ships with Python)
 import re
+import csv
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
@@ -30,6 +31,16 @@ NORM_OPTIONS = [
     ("punct",      "Remove punctuation", True),
     ("lower",      "Lowercase Latin letters", True),
     ("nonum",      "Ignore numbers (drop digit tokens)", False),
+]
+
+# Column groups match the video summary layout in Book.xlsx. Student files are
+# assigned to these models in the order they are added to the app.
+MODEL_GROUPS = [
+    ("Model A : Whisper", "Model A"),
+    ("Model B : Cohere", "Model B"),
+    ("Model C : Gemma", "Model C"),
+    ("Model D : Gemini", "Model D"),
+    ("Model f : JAIS", "Model F"),
 ]
 
 
@@ -173,6 +184,7 @@ class App(tk.Tk):
 
 	
         self.gold = None          # Gold standard transcription and its metadata.
+        self.video_id = tk.StringVar()
         self.students = []        # List of student/ASR transcription files.
         self.results = []         #Evaluation results for each file.
         self.opts = {k: tk.BooleanVar(value=d) for k, _, d in NORM_OPTIONS} #Current normalization checkbox states.
@@ -184,6 +196,8 @@ class App(tk.Tk):
         # --- 1. gold standard ---------------------------------------------
         g = ttk.LabelFrame(root, text="1. Gold standard", padding=10)
         g.pack(fill="x")
+        ttk.Label(g, text="Video id:").pack(side="left")
+        ttk.Entry(g, textvariable=self.video_id, width=24).pack(side="left", padx=(6, 12))
         self.gold_lbl = ttk.Label(g, text="No file selected", foreground="#777")
         self.gold_lbl.pack(side="left", fill="x", expand=True)
         ttk.Button(g, text="Enter text…", command=self.pick_gold_text).pack(side="right")
@@ -197,7 +211,11 @@ class App(tk.Tk):
                             command=self.recompute).grid(row=i // 4, column=i % 4, sticky="w", padx=8, pady=2)
 
         # --- 3. students --------------------------------------------------
-        s = ttk.LabelFrame(root, text="3. Student outputs", padding=10)
+        s = ttk.LabelFrame(
+            root,
+            text="3. Student outputs — add files in order: Whisper, Cohere, Gemma, Gemini, JAIS",
+            padding=10,
+        )
         s.pack(fill="x", pady=10)
         bar = ttk.Frame(s)
         bar.pack(fill="x", pady=(0, 6))
@@ -386,10 +404,36 @@ class App(tk.Tk):
         if not self.results:
             messagebox.showinfo("Nothing to export", "Add at least one student file first.")
             return
+        video_id = self.video_id.get().strip()
+        if not video_id:
+            messagebox.showwarning("Video id required", "Enter the video id before exporting.")
+            return
+        if len(self.results) > len(MODEL_GROUPS):
+            messagebox.showwarning("Too many model files", "The workbook layout supports five model output files.")
+            return
         path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="wer_results.csv",
                                             filetypes=[("CSV files", "*.csv")])
         if path:
-            pd.DataFrame(self.results).to_csv(path, index=False, encoding="utf-8-sig")
+            fields = ["Video id"]
+            row = {"Video id": video_id}
+            for (model_title, model_key), result in zip(MODEL_GROUPS, self.results):
+                fields.extend([f"{model_key} WER", f"{model_key} CER",
+                               f"{model_key} Substitutions/Deletions/Insertions"])
+                row[f"{model_key} WER"] = result["WER"]
+                row[f"{model_key} CER"] = result["CER"]
+                row[f"{model_key} Substitutions/Deletions/Insertions"] = "/".join(
+                    str(result[key]) for key in ("Substitutions", "Deletions", "Insertions")
+                )
+            # Include every workbook model column even when a file was not added.
+            for model_title, model_key in MODEL_GROUPS[len(self.results):]:
+                fields.extend([f"{model_key} WER", f"{model_key} CER",
+                               f"{model_key} Substitutions/Deletions/Insertions"])
+                row.update({f"{model_key} WER": "", f"{model_key} CER": "",
+                            f"{model_key} Substitutions/Deletions/Insertions": ""})
+            with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                writer.writerow(row)
             self.status.configure(text=f"Saved {Path(path).name}")
 
 

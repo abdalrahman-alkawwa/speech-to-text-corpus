@@ -70,6 +70,7 @@ from src.snr_estimator import (
 from src import transcriber
 from src import normalizer
 from src import evaluator
+from src import voter
 
 
 # ============================================================
@@ -580,7 +581,8 @@ def run_pipeline(
     # ========================================================
 
     transcripts_path = None
-    triage_summary_path = None
+    quality_summary_path = None
+    voting_summary_path = None
     diarization_path = None
 
     if run_transcription:
@@ -804,29 +806,32 @@ def run_pipeline(
             )
 
             # ------------------------------------------------
-            # STAGE 9: EVALUATION AND TRIAGE
+            # STAGE 9: MODEL VOTING AND INDEPENDENT QUALITY FLAGS
             # ------------------------------------------------
 
             _banner(
-                ">>> STAGE 9: ASR EVALUATION AND HUMAN-REVIEW TRIAGE"
+                ">>> STAGE 9: EQUAL-WEIGHT ASR VOTING"
             )
-            report_stage("Stage 9/9 · comparing transcripts and assigning review triage")
+            report_stage("Stage 9/9 · voting across available ASR transcripts")
 
             print(
-                "[pipeline] Calculating WER, CER and triage labels."
+                "[pipeline] Calculating A/B diagnostics and independent quality flags."
             )
 
             evaluator.evaluate_video(
-                video_id
+                video_id, include_transcript_triage=False
             )
 
-            triage_summary_path = (
+            quality_summary_path = (
                 METADATA_DIR
-                / f"{video_id}_triage_summary.json"
+                / f"{video_id}_quality_summary.json"
             )
+
+            vote_summary = voter.evaluate_video(video_id)
+            voting_summary_path = METADATA_DIR / f"{video_id}_voting_summary.json"
 
             print(
-                "[pipeline] Evaluation and triage completed."
+                f"[pipeline] Voting completed: {vote_summary['counts']}"
             )
 
     # ========================================================
@@ -891,14 +896,20 @@ def run_pipeline(
         )
 
         print(
-            "  • Normalization:   Completed for both engines"
+            "  • Normalization:   Completed for all saved model outputs"
         )
 
-    if triage_summary_path is not None:
+    if quality_summary_path is not None:
 
         print(
-            f"  • Evaluation:      "
-            f"metadata/{video_id}_triage_summary.json"
+            f"  • Quality flags:   "
+            f"metadata/{video_id}_quality_summary.json"
+        )
+
+    if voting_summary_path is not None:
+        print(
+            f"  • ASR voting:      "
+            f"metadata/{video_id}_voting_summary.json"
         )
 
     print(
@@ -927,7 +938,8 @@ def run_pipeline(
         "snr_records": snr_records,
         "transcripts_path": transcripts_path,
         "diarization_path": diarization_path,
-        "triage_summary_path": triage_summary_path,
+        "quality_summary_path": quality_summary_path,
+        "voting_summary_path": voting_summary_path,
     }
 
 

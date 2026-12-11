@@ -66,7 +66,7 @@ VAD_SPEECH_THRESHOLD = 0.5
 VAD_UNCERTAIN_LOW = 0.3
 
 # Keep this fairly small so short pauses remain visible to the annotator.
-# This is a cleanup setting, not the final 5–15 second ASR segmentation rule.
+# This is a cleanup setting, not the final configurable ASR segmentation rule.
 MIN_REGION_DURATION_SEC = 1.5
 
 
@@ -596,7 +596,7 @@ def merge_frames_into_regions(
     Regions shorter than `min_duration` are absorbed into a neighboring
     region. A short first region is absorbed forward; later short regions are
     absorbed backward. This is only light smoothing: it is not the separate
-    5–15 second segmentation stage required for ASR.
+    configurable-duration segmentation stage required for ASR.
     """
     if sr <= 0 or frame_size <= 0:
         raise ValueError("sr and frame_size must be greater than zero.")

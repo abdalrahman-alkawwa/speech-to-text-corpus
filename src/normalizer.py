@@ -5,7 +5,7 @@ Stage 8: Deterministic Arabic/English transcript normalization.
 
 Why this stage exists
 ---------------------
-Stage 9 measures how much the two engines disagree (WER/CER).  Raw transcripts
+Stage 9 measures how much model transcripts disagree (WER/CER).  Raw transcripts
 disagree for reasons that have nothing to do with hearing the audio differently:
 
     Whisper:  "بال70 هدف"          MMS:  "بالسبعين هدف"      (digits vs words)
@@ -18,7 +18,7 @@ language, so the remaining differences are real ones. It is purely rule-based
 (no model, no randomness), idempotent, and NEVER overwrites raw text: results go
 into separate *_text_norm fields.
 
-The rules (norm_v1)
+The rules (norm_v3)
 -------------------
  1. Unicode NFKC (folds Arabic presentation forms such as the lam-alef ligature).
  2. Remove invisible direction/format characters, tatweel (ـ) and all diacritics.
@@ -33,6 +33,7 @@ The rules (norm_v1)
  7. English numbers remain numeric, percent becomes "percent", and Latin text is lowercased.
     Arabic-English mixed text keeps numbers numeric if it contains Latin words.
  8. Punctuation and symbols -> space; whitespace collapsed.
+ 9. A standalone Arabic conjunction و is joined to the following Arabic word.
 
 What it does NOT do (flagged instead)
 -------------------------------------
@@ -62,8 +63,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 METADATA_DIR = PROJECT_ROOT / "metadata"
 
-NORM_VERSION = "norm_v2_language_aware"
-TEXT_FIELDS = ("asr_a_text", "asr_b_text")          # each gets a "<name>_norm" companion
+NORM_VERSION = "norm_v3_all_models_shared_waw"
+TEXT_FIELDS = tuple(f"asr_{letter}_text" for letter in "abcdef")
+_ARABIC_LANGUAGE_CODES = {"ar", "eg"}  # ar-EG collapses to ar; Jais uses EG.
 
 # --------------------------------------------------------------------------- #
 # Character-level rules
@@ -196,6 +198,33 @@ def _expand_numbers(text: str) -> str:
     return re.sub(r"[0-9]+", repl, text)
 
 
+def canonicalize_arabic_waw_spacing(text: Optional[str]) -> Optional[str]:
+    """Join a standalone Arabic conjunction و to the following Arabic word.
+
+    ASR systems vary between attached ("ومصر") and detached ("و مصر") forms.
+    This comparison-only canonicalization is applied after normalization and
+    does not change any saved raw transcript.
+    """
+    if text is None:
+        return None
+    words = text.split()
+    canonical: List[str] = []
+    index = 0
+    while index < len(words):
+        next_is_arabic = (
+            index + 1 < len(words)
+            and words[index + 1]
+            and "\u0600" <= words[index + 1][0] <= "\u06ff"
+        )
+        if words[index] == "و" and next_is_arabic:
+            canonical.append("و" + words[index + 1])
+            index += 2
+        else:
+            canonical.append(words[index])
+            index += 1
+    return " ".join(canonical)
+
+
 # --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
@@ -224,7 +253,7 @@ def _normalize(
     s = s.translate(_DIGIT_MAP)
     s = _map_chars(s).lower()
     has_latin = bool(re.search(r"[a-z]", s))
-    arabic_rules = language == "ar" or (not language and not has_latin)
+    arabic_rules = language in _ARABIC_LANGUAGE_CODES or (not language and not has_latin)
     if not arabic_rules:
         # Keep English numbers in their written form (e.g. 5G, 2026) and
         # avoid replacing percent signs with Arabic words.
@@ -242,6 +271,7 @@ def _normalize(
     s = _map_chars(s)                                          # the number words need the same spelling rules
     s = re.sub(r"[^\w\s]|_", " ", s)                           # punctuation / symbols -> space
     s = re.sub(r"\s+", " ", s).strip()
+    s = canonicalize_arabic_waw_spacing(s) or ""
     flags = _flags(s) + (["decimal_number"] if had_decimal else [])
     return s, sorted(set(flags))
 

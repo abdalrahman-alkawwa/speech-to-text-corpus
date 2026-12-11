@@ -32,7 +32,7 @@ from src.snr_estimator import estimate_wada_snr
 META = PROJECT_ROOT / "metadata"
 LABELS = ["speech", "music", "mixed"]
 QUALITIES = ["", "clean", "noisy"]
-TRIAGE_LABELS = ["difficult", "human_choice", "review_needed", "accepted"]
+VOTE_STATUSES = ["needs_review", "insufficient_models", "accepted"]
 
 st.set_page_config(
     page_title="Arabic Speech Corpus Studio",
@@ -137,8 +137,8 @@ def _videos():
     return rs.list_videos(META)
 
 
-def _triage_reasons(clip):
-    reasons = clip.get("triage_reasons") or []
+def _vote_reasons(clip):
+    reasons = clip.get("vote_reasons") or []
     if isinstance(reasons, str):
         reasons = [reasons]
     return [str(reason) for reason in reasons if reason]
@@ -155,6 +155,67 @@ def _reason_badges(reasons):
         for reason in (reasons or [])
     )
     return badges or "<span style='color:#9ba8bb'>No specific flags</span>"
+
+
+def _vote_preview_html(slots):
+    if not slots:
+        return "<span style='color:#9ba8bb'>No model transcripts are available to vote.</span>"
+    pieces = []
+    for slot in slots:
+        token = slot.get("consensus_token")
+        resolved = bool(slot.get("resolved"))
+        support = slot.get("support", 0)
+        eligible = slot.get("eligible", 0)
+        alternatives = slot.get("alternatives", [])
+        choices = " · ".join(
+            f"{choice.get('token') or '∅'}: {choice.get('votes', 0)}"
+            for choice in alternatives
+        )
+        if token is None:
+            if resolved:
+                pieces.append(
+                    "<span title='Majority omitted this position' style='color:#8692a5;"
+                    "border-bottom:1px dashed #8692a5'>〔omitted〕</span>"
+                )
+            else:
+                pieces.append(
+                    f"<span title='{html.escape(choices)}' style='color:#ff9aaa;"
+                    "background:rgba(225,91,112,.16);padding:.08rem .2rem;border-radius:4px'>"
+                    f"〔{html.escape(choices or 'unresolved word')}〕</span>"
+                )
+            continue
+        color = "#8ee0d1" if resolved else "#ffd27a"
+        background = "rgba(86,197,181,.10)" if resolved else "rgba(240,180,75,.18)"
+        pieces.append(
+            f"<span title='{html.escape(str(support) + '/' + str(eligible) + ' votes · ' + choices)}' "
+            f"style='color:{color};background:{background};padding:.08rem .14rem;"
+            f"border-radius:4px'>{html.escape(str(token))}</span>"
+        )
+    return (
+        "<div dir='rtl' style='text-align:right;font-size:1.2rem;line-height:2;"
+        "padding:.65rem .8rem;border:1px solid rgba(128,128,128,.35);border-radius:8px'>"
+        + " ".join(pieces)
+        + "</div>"
+    )
+
+
+def _vote_table_rows(slots):
+    rows = []
+    for index, slot in enumerate(slots or [], start=1):
+        model_tokens = slot.get("model_tokens") or {}
+        alternatives = slot.get("alternatives") or []
+        rows.append({
+            "Word slot": index,
+            "Vote": slot.get("consensus_token") or "∅",
+            "Resolved": "Yes" if slot.get("resolved") else "Conflict",
+            "Support": f"{slot.get('support', 0)}/{slot.get('eligible', 0)}",
+            "Alternatives": " · ".join(
+                f"{choice.get('token') or '∅'} ({choice.get('votes', 0)})"
+                for choice in alternatives
+            ),
+            **{f"Model {model}": model_tokens.get(model) or "∅" for model in "ABCDEF"},
+        })
+    return rows
 
 
 def _reset_review_position():
@@ -215,6 +276,32 @@ def _audio_player(payload: bytes, playback_rate: float):
         </script>""",
         height=116,
     )
+
+
+def _review_export_bytes(path: Path) -> bytes:
+    """Export review data with explicit, separate transcript and audio statuses."""
+    header_names = {
+        "status": "corpus_status",
+        "review_status": "transcript_review_status",
+        "quality_check_status": "audio_quality_check_status",
+        "quality_checked_by": "audio_quality_checked_by",
+        "quality_checked_at": "audio_quality_checked_at",
+        "quality_flags_json": "audio_quality_flags_json",
+        "normalization_flags_json": "transcript_normalization_flags_json",
+    }
+    with open(path, "r", encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        output = io.StringIO(newline="")
+        fieldnames = [header_names.get(name, name) for name in (reader.fieldnames or [])]
+        writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for row in reader:
+            writer.writerow({
+                header_names.get(name, name): value
+                for name, value in row.items()
+                if name is not None
+            })
+    return output.getvalue().encode("utf-8-sig")
 
 
 @st.cache_data(show_spinner=False)
@@ -366,6 +453,61 @@ def _render_pipeline():
     with left:
         with st.container(border=True):
             st.markdown('<div class="cs-panel-title"><span class="cs-icon">↗</span> Source recording</div><p class="cs-panel-sub">Choose the media you want to turn into a labelled corpus.</p>', unsafe_allow_html=True)
+            st.markdown('<div class="cs-panel-title"><span class="cs-icon">⌁</span> Segment duration</div><p class="cs-panel-sub">Enter the minimum and maximum clip lengths for this run.</p>', unsafe_allow_html=True)
+            segment_duration_unit = st.selectbox(
+                "Duration unit",
+                ["Minutes", "Seconds"],
+                key="segment_duration_unit_v4",
+            )
+            unit_label = segment_duration_unit.lower()
+            duration_scale = 60.0 if segment_duration_unit == "Minutes" else 1.0
+            duration_cols = st.columns(2)
+            with duration_cols[0]:
+                segment_min_input = st.text_input(
+                    f"Minimum segment length ({unit_label})",
+                    key=f"segment_min_duration_{unit_label}_v4",
+                    placeholder=f"Positive number in {unit_label}",
+                    help="Required for each pipeline run. Decimal values are supported.",
+                )
+            with duration_cols[1]:
+                segment_max_input = st.text_input(
+                    f"Maximum segment length ({unit_label})",
+                    key=f"segment_max_duration_{unit_label}_v4",
+                    placeholder=f"Greater than the minimum, in {unit_label}",
+                    help="Required for each pipeline run. Decimal values are supported.",
+                )
+            segment_min_duration = None
+            segment_max_duration = None
+            duration_input_error = False
+            try:
+                if segment_min_input.strip():
+                    segment_min_duration = float(segment_min_input.strip())
+                if segment_max_input.strip():
+                    segment_max_duration = float(segment_max_input.strip())
+            except ValueError:
+                duration_input_error = True
+            segment_min_duration_sec = (
+                segment_min_duration * duration_scale
+                if segment_min_duration is not None and segment_min_duration > 0
+                else None
+            )
+            segment_max_duration_sec = (
+                segment_max_duration * duration_scale
+                if segment_max_duration is not None and segment_max_duration > 0
+                else None
+            )
+            if segment_min_duration_sec is not None and segment_max_duration_sec is not None:
+                st.caption(
+                    f"This run will use {segment_min_duration:g}–{segment_max_duration:g} "
+                    f"{unit_label} ({segment_min_duration_sec:g}–{segment_max_duration_sec:g} seconds)."
+                )
+            else:
+                st.caption("Enter both values. The range is required; no duration is assumed.")
+            st.caption(
+                "Cuts prefer pauses and Whisper word boundaries. Short natural speech regions "
+                "can remain shorter, and a region with no safe cut can exceed the maximum."
+            )
+            st.divider()
             with st.form("pipeline_form", clear_on_submit=False):
                 source = st.text_input(
                     "Video URL or local media path",
@@ -377,46 +519,6 @@ def _render_pipeline():
                     placeholder="Licence / permission, speaker context, dialect, recording conditions…",
                     height=100,
                     help="These notes are saved with the recording metadata.",
-                )
-                st.divider()
-                st.markdown('<div class="cs-panel-title"><span class="cs-icon">⌁</span> Segment duration</div><p class="cs-panel-sub">Choose the preferred minimum and maximum length for each speech clip.</p>', unsafe_allow_html=True)
-                segment_duration_unit = st.selectbox(
-                    "Duration unit",
-                    ["Seconds", "Minutes"],
-                    key="segment_duration_unit",
-                )
-                is_minutes = segment_duration_unit == "Minutes"
-                duration_scale = 60.0 if is_minutes else 1.0
-                duration_step = 0.1 if is_minutes else 1.0
-                min_default, max_default = (0.1, 0.25) if is_minutes else (5.0, 15.0)
-                unit_label = segment_duration_unit.lower()
-                duration_cols = st.columns(2)
-                with duration_cols[0]:
-                    segment_min_duration = st.number_input(
-                        f"Minimum preferred length ({unit_label})",
-                        min_value=0.01,
-                        value=min_default,
-                        step=duration_step,
-                        key=f"segment_min_duration_{unit_label}",
-                        help="Enter any positive duration. The selected unit is converted automatically.",
-                    )
-                with duration_cols[1]:
-                    segment_max_duration = st.number_input(
-                        f"Maximum preferred length ({unit_label})",
-                        min_value=0.02,
-                        value=max_default,
-                        step=duration_step,
-                        key=f"segment_max_duration_{unit_label}",
-                        help="No preset upper limit. The selected unit is converted automatically.",
-                    )
-                segment_min_duration_sec = segment_min_duration * duration_scale
-                segment_max_duration_sec = segment_max_duration * duration_scale
-                st.caption(
-                    f"Values are entered in {unit_label}; the maximum must be greater than the minimum."
-                )
-                st.caption(
-                    "Cuts prefer pauses and can use word boundaries from the existing Whisper model. "
-                    "You can still merge segments later in the review workspace."
                 )
                 st.divider()
                 st.markdown('<div class="cs-panel-title"><span class="cs-icon">⚙</span> Transcription settings</div><p class="cs-panel-sub">Control language handling and how many segments are sent to the ASR systems.</p>', unsafe_allow_html=True)
@@ -514,7 +616,11 @@ def _render_pipeline():
                     "▶  Run complete pipeline", type="primary", use_container_width=True
                 )
             preview_source = Path(source.strip().strip('"')).expanduser() if source.strip() else None
-            if preview_source and preview_source.is_file():
+            if (
+                preview_source and preview_source.is_file()
+                and segment_min_duration_sec and segment_max_duration_sec
+                and segment_min_duration_sec < segment_max_duration_sec
+            ):
                 try:
                     preview_duration = float(sf.info(str(preview_source)).duration)
                     shortest_count = max(1, math.ceil(preview_duration / segment_max_duration_sec))
@@ -535,8 +641,23 @@ def _render_pipeline():
             st.caption("Tip: use a small transcription limit first to validate a new source before processing every segment.")
 
     if submitted:
+        if duration_input_error:
+            st.error(f"Segment lengths must be valid numeric values in {unit_label}.")
+            return
+        if (
+            segment_min_duration is not None
+            and (not math.isfinite(segment_min_duration) or segment_min_duration <= 0)
+        ) or (
+            segment_max_duration is not None
+            and (not math.isfinite(segment_max_duration) or segment_max_duration <= 0)
+        ):
+            st.error(f"Both segment lengths must be finite values greater than zero {unit_label}.")
+            return
+        if segment_min_duration_sec is None or segment_max_duration_sec is None:
+            st.error(f"Enter both the minimum and maximum segment lengths in {unit_label}.")
+            return
         if segment_max_duration_sec <= segment_min_duration_sec:
-            st.error("Maximum preferred segment length must be greater than the minimum.")
+            st.error("Maximum segment length must be greater than the minimum.")
             return
         if not source.strip():
             st.error("Enter a video URL or local audio/video path before starting.")
@@ -607,8 +728,9 @@ def _render_pipeline():
                 )
                 st.caption(
                     f"Preferred segment range: {segment_min_duration:g}–"
-                    f"{segment_max_duration:g} {unit_label}. Clips can exceed the "
-                    "maximum when neither a suitable pause nor a usable word boundary is found."
+                    f"{segment_max_duration:g} {unit_label} ({segment_min_duration_sec:g}–"
+                    f"{segment_max_duration_sec:g} seconds). Short natural speech regions may "
+                    "be shorter; clips can exceed the maximum when no safe cut is found."
                 )
                 metric_cols = st.columns(4)
                 metric_cols[0].metric("Classified regions", f"{regions_count:,}")
@@ -659,7 +781,7 @@ def _render_pipeline():
                     with result_cols[1]:
                         st.download_button(
                             "↓  Download review CSV",
-                            data=csv_path.read_bytes(),
+                            data=_review_export_bytes(csv_path),
                             file_name=csv_path.name,
                             mime="text/csv",
                             key=f"pipeline_download_{video_id}",
@@ -740,23 +862,34 @@ def _render_review():
         ).strip()
         review_route = st.radio(
             "Review route",
-            ["Transcript issues", "Audio quality checks", "All flagged"],
+            ["Transcript issues", "Audio quality checks"],
             key="review_route",
             on_change=_reset_review_position,
-            help="Transcript status and audio or model quality warnings are tracked separately.",
+            help="Each route has its own status and progress. A quality check does not accept or reopen a transcript.",
         )
-        shown_triage = st.multiselect(
-            "Transcript statuses", TRIAGE_LABELS,
-            default=["difficult", "human_choice", "review_needed"],
-            key="review_triage",
-            on_change=_reset_review_position,
-            disabled=review_route != "Transcript issues",
+        st.caption(
+            "Transcript pending means the words need review. Quality pending means "
+            "the audio or model-quality warning needs a separate check."
         )
-        show_status = st.radio(
-            "Review queue", ["Pending only", "All segments"],
-            key="review_status",
-            on_change=_reset_review_position,
-        )
+        if review_route == "Transcript issues":
+            shown_vote_status = st.multiselect(
+                "Transcript vote statuses", VOTE_STATUSES,
+                default=["needs_review", "insufficient_models"],
+                key="review_vote_status",
+                on_change=_reset_review_position,
+            )
+            show_status = st.radio(
+                "Transcript queue", ["Pending only", "All segments"],
+                key="transcript_review_queue_status",
+                on_change=_reset_review_position,
+            )
+        else:
+            shown_vote_status = None
+            show_status = st.radio(
+                "Quality-check queue", ["Pending checks", "All flagged segments"],
+                key="quality_check_queue_status",
+                on_change=_reset_review_position,
+            )
         order = st.selectbox(
             "Order", ["Hardest first", "Recording order", "Random spot-check"],
             key="review_order",
@@ -780,35 +913,31 @@ def _render_review():
         "Recording order": "recording",
         "Random spot-check": "random",
     }[order]
-    queue_labels = shown_triage or None
-    queue_statuses = ("pending",) if show_status == "Pending only" else None
     if review_route == "Audio quality checks":
-        queue_labels = TRIAGE_LABELS
-        # Quality checks are an independent audit route and must include transcripts
-        # that were automatically accepted by the transcript comparison.
-        queue_statuses = None
-    elif review_route == "All flagged":
-        queue_labels = TRIAGE_LABELS
-        queue_statuses = None
-    queue = rs.build_queue(
-        clips,
-        decisions,
-        labels=queue_labels,
-        statuses=queue_statuses,
-        order=order_key,
-        seed=1,
-    )
-    if review_route == "Audio quality checks":
+        # Quality checks include accepted and pending transcripts, but are
+        # filtered only by the independent quality-check status.
+        queue = rs.build_queue(
+            clips, decisions, labels=None, statuses=None, order=order_key, seed=1,
+        )
         queue = [item for item in queue if item.get("quality_flags")]
-    elif review_route == "All flagged":
-        queue = [
-            item for item in queue
-            if (item.get("triage_label") or "review_needed") != "accepted"
-            or item.get("quality_flags")
-        ]
+        if show_status == "Pending checks":
+            queue = [item for item in queue if item.get("quality_check_status") == "pending"]
+    else:
+        queue = rs.build_queue(
+            clips,
+            decisions,
+            labels=shown_vote_status or None,
+            statuses=("pending",) if show_status == "Pending only" else None,
+            order=order_key,
+            seed=1,
+        )
     reason_values = {
         reason for item in clips
-        for reason in (_triage_reasons(item) + list(item.get("quality_flags") or []))
+        for reason in (
+            list(item.get("quality_flags") or [])
+            if review_route == "Audio quality checks"
+            else _vote_reasons(item) + list(item.get("normalization_flags") or [])
+        )
     }
     selected_reasons = st.multiselect(
         "Filter by review reason",
@@ -822,7 +951,9 @@ def _render_review():
         queue = [
             item for item in queue
             if selected_reason_set.intersection(
-                _triage_reasons(item) + list(item.get("quality_flags") or [])
+                list(item.get("quality_flags") or [])
+                if review_route == "Audio quality checks"
+                else _vote_reasons(item) + list(item.get("normalization_flags") or [])
             )
         ]
     if review_search:
@@ -834,14 +965,32 @@ def _render_review():
             )).casefold()
         ]
 
-    reviewed = counts["total"] - counts["pending"]
-    st.progress(reviewed / counts["total"] if counts["total"] else 0.0)
-    progress_cols = st.columns(5)
-    progress_cols[0].metric("Reviewed", f"{reviewed}/{counts['total']}")
-    progress_cols[1].metric("Accepted", counts["accepted"])
-    progress_cols[2].metric("Corrected", counts["corrected"])
-    progress_cols[3].metric("Rejected", counts["rejected"])
-    progress_cols[4].metric("Pending", counts["pending"])
+    if review_route == "Transcript issues":
+        reviewed = counts["total"] - counts["pending"]
+        st.caption("Transcript review progress")
+        st.progress(reviewed / counts["total"] if counts["total"] else 0.0)
+        progress_cols = st.columns(5)
+        progress_cols[0].metric("Reviewed transcripts", f"{reviewed}/{counts['total']}")
+        progress_cols[1].metric("Accepted", counts["accepted"])
+        progress_cols[2].metric("Corrected", counts["corrected"])
+        progress_cols[3].metric("Rejected", counts["rejected"])
+        progress_cols[4].metric("Pending transcript", counts["pending"])
+    else:
+        quality_items = [
+            item for item in clips
+            if item.get("quality_flags")
+            and rs.status_of(decisions.get(item["segment_id"])) != "deleted"
+        ]
+        quality_checked = sum(
+            item.get("quality_check_status") == "checked" for item in quality_items
+        )
+        quality_pending = max(0, len(quality_items) - quality_checked)
+        st.caption("Audio-quality check progress · independent of transcript decisions")
+        st.progress(quality_checked / len(quality_items) if quality_items else 0.0)
+        progress_cols = st.columns(3)
+        progress_cols[0].metric("Flagged for quality", len(quality_items))
+        progress_cols[1].metric("Quality checks complete", quality_checked)
+        progress_cols[2].metric("Pending quality checks", quality_pending)
     notice = st.session_state.pop("review_notice", None)
     if notice:
         st.success(notice)
@@ -999,7 +1148,7 @@ def _render_review():
     if output_csv.exists():
         st.download_button(
             "Download per-video CSV",
-            data=output_csv.read_bytes(),
+            data=_review_export_bytes(output_csv),
             file_name=output_csv.name,
             mime="text/csv",
             key=f"download_{video_id}",
@@ -1036,9 +1185,9 @@ def _render_review():
         source_duration = sf.info(str(audio_source)).duration
         bounds = st.columns(2)
         with bounds[0]:
-            st.number_input("Start (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=start_key)
+            st.number_input("Start (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=start_key, disabled=review_route != "Transcript issues")
         with bounds[1]:
-            st.number_input("End (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=end_key)
+            st.number_input("End (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=end_key, disabled=review_route != "Transcript issues")
         if st.session_state[end_key] > st.session_state[start_key]:
             payload = _audio_bytes(audio_source, st.session_state[start_key], st.session_state[end_key])
             if payload:
@@ -1060,7 +1209,7 @@ def _render_review():
         st.caption(
             "Structural edits and their audit history are stored in the review CSV. "
             "WADA SNR is recalculated when source audio is available; new or "
-            "changed segments need fresh ASR transcripts."
+            "changed segments need fresh ASR transcripts. Make these edits in Transcript issues."
         )
         if not reviewer:
             st.info("Enter your name in Review settings to enable structural edits.")
@@ -1074,10 +1223,10 @@ def _render_review():
             min_value=0.0,
             step=0.05,
             key=split_key,
-            disabled=not reviewer,
+            disabled=not reviewer or review_route != "Transcript issues",
         )
         split_col, delete_col = st.columns(2)
-        if split_col.button("Split segment", key=f"split_{sid}", disabled=not reviewer):
+        if split_col.button("Split segment", key=f"split_{sid}", disabled=not reviewer or review_route != "Transcript issues"):
             try:
                 split_at = st.session_state[split_key]
                 child_snrs = (
@@ -1102,7 +1251,7 @@ def _render_review():
                 st.rerun()
             except (ValueError, KeyError, OSError) as exc:
                 st.error(str(exc))
-        if delete_col.button("Delete segment", key=f"delete_{sid}", disabled=not reviewer):
+        if delete_col.button("Delete segment", key=f"delete_{sid}", disabled=not reviewer or review_route != "Transcript issues"):
             try:
                 rs.delete_segment(video_id, sid, reviewer, META)
                 st.session_state["review_notice"] = "Segment marked deleted; its row and change history remain in the CSV."
@@ -1121,12 +1270,12 @@ def _render_review():
                 merge_choices,
                 max_selections=1,
                 key=f"merge_with_{sid}",
-                disabled=not reviewer,
+                disabled=not reviewer or review_route != "Transcript issues",
             )
             if st.button(
                 "Merge selected segments",
                 key=f"merge_{sid}",
-                disabled=not reviewer or not selected_merge,
+                disabled=not reviewer or review_route != "Transcript issues" or not selected_merge,
             ):
                 try:
                     other = next(c for c in clips if c["segment_id"] == selected_merge[0])
@@ -1151,18 +1300,18 @@ def _render_review():
         add_start = add_cols[0].number_input(
             "New segment start (seconds)", min_value=0.0,
             max_value=float(source_duration) if audio_source else None, value=0.0,
-            step=0.05, key=f"add_start_{video_id}", disabled=not reviewer,
+            step=0.05, key=f"add_start_{video_id}", disabled=not reviewer or review_route != "Transcript issues",
         )
         add_end = add_cols[1].number_input(
             "New segment end (seconds)", min_value=0.0,
             max_value=float(source_duration) if audio_source else None, value=1.0,
-            step=0.05, key=f"add_end_{video_id}", disabled=not reviewer,
+            step=0.05, key=f"add_end_{video_id}", disabled=not reviewer or review_route != "Transcript issues",
         )
         add_label = st.selectbox(
             "New segment label", LABELS,
-            key=f"add_label_{video_id}", disabled=not reviewer,
+            key=f"add_label_{video_id}", disabled=not reviewer or review_route != "Transcript issues",
         )
-        if st.button("Add segment", key=f"add_segment_{video_id}", disabled=not reviewer):
+        if st.button("Add segment", key=f"add_segment_{video_id}", disabled=not reviewer or review_route != "Transcript issues"):
             try:
                 new_id = rs.add_segment(
                     video_id, add_start, add_end, reviewer,
@@ -1183,18 +1332,28 @@ def _render_review():
             except (ValueError, KeyError, OSError) as exc:
                 st.error(str(exc))
 
-    triage = clip.get("triage_label") or "review_needed"
+    vote_status = clip.get("vote_status") or "insufficient_models"
     info, transcripts = st.columns([1, 2])
     with info:
-        st.markdown(f"**Transcript status:** {triage}")
+        st.markdown(f"**Transcript vote:** {vote_status}")
+        st.caption(
+            f"Model outputs counted: {clip.get('vote_model_count', 0)} · "
+            f"Unresolved word slots: {clip.get('vote_unresolved_words', 0)}"
+        )
         quality_flags = clip.get("quality_flags") or []
         st.markdown(
             "**Audio / model quality:** "
             + ("warning" if quality_flags else "no warning")
         )
-        st.markdown(f"**Current review status:** {rs.status_of(decisions.get(sid))}")
+        st.markdown(f"**Transcript review status:** {rs.status_of(decisions.get(sid))}")
+        st.markdown(
+            "**Quality check status:** "
+            + str(clip.get("quality_check_status") or "not_required")
+        )
+        if clip.get("quality_checked_by"):
+            st.caption(f"Quality checked by {clip['quality_checked_by']}")
         if clip.get("wer") is not None:
-            st.caption(f"Model disagreement · WER {clip['wer']:.3f} · CER {clip.get('cer', 0):.3f}")
+            st.caption(f"Whisper–Cohere diagnostic · WER {clip['wer']:.3f} · CER {clip.get('cer', 0):.3f}")
         if clip.get("snr_wada_db") is not None:
             st.caption(f"WADA SNR: {clip['snr_wada_db']:.2f} dB")
         boundary_method = clip.get("boundary_method") or "unknown"
@@ -1207,14 +1366,34 @@ def _render_review():
             f"{clip.get('boundary_check') or 'not recorded'}"
         )
         st.markdown(
-            "**Transcript reasons**<br>" + _reason_badges(clip.get("triage_reasons")),
+            "**Vote reasons**<br>" + _reason_badges(clip.get("vote_reasons")),
             unsafe_allow_html=True,
         )
         st.markdown(
             "**Quality flags**<br>" + _reason_badges(quality_flags),
             unsafe_allow_html=True,
         )
+        if review_route == "Transcript issues":
+            st.markdown(
+                "**Transcript normalization notes**<br>"
+                + _reason_badges(clip.get("normalization_flags")),
+                unsafe_allow_html=True,
+            )
     with transcripts:
+        vote_slots = clip.get("vote_word_slots") or []
+        st.markdown("**Equal-weight consensus proposal · normalized words**")
+        st.markdown(_vote_preview_html(vote_slots), unsafe_allow_html=True)
+        st.caption(
+            "Only words with at least 3 matching votes enter the transcript. "
+            "Unresolved slots show their alternatives here and in the vote table. "
+            "Positions omitted by at least 3 models appear as 〔omitted〕."
+        )
+        with st.expander(f"Word-by-word model votes ({len(vote_slots)} slots)"):
+            vote_rows = _vote_table_rows(vote_slots)
+            if vote_rows:
+                st.dataframe(pd.DataFrame(vote_rows), use_container_width=True, hide_index=True)
+            else:
+                st.info("No model outputs are available for voting yet.")
         language_a = clip.get("asr_a_language") or "unknown"
         language_b = clip.get("asr_b_language") or "unknown"
         direction_a = "rtl" if language_a == "ar" else "ltr"
@@ -1256,7 +1435,7 @@ def _render_review():
         if st.button(
             "Transcribe this segment with both models",
             key=f"transcribe_review_{sid}",
-            disabled=not reviewer or not (asr_audio and asr_audio.is_file()),
+            disabled=review_route != "Transcript issues" or not reviewer or not (asr_audio and asr_audio.is_file()),
             help="Runs faster-whisper, then Cohere, and saves each result to the review CSV.",
         ):
             from src import transcriber
@@ -1322,7 +1501,7 @@ def _render_review():
         if st.button(
             "Transcribe this segment with Gemma 4",
             key=f"transcribe_gemma_{sid}",
-            disabled=not reviewer or not (asr_audio and asr_audio.is_file()),
+            disabled=review_route != "Transcript issues" or not reviewer or not (asr_audio and asr_audio.is_file()),
             help="Runs Gemma 4's audio model through llama.cpp; Ollama's Gemma endpoint does not accept audio.",
         ):
             from src import transcriber
@@ -1339,7 +1518,7 @@ def _render_review():
         if st.button(
             "Transcribe this segment with Gemini",
             key=f"transcribe_gemini_{sid}",
-            disabled=not reviewer or not gemini_ready or not (asr_audio and asr_audio.is_file()),
+            disabled=review_route != "Transcript issues" or not reviewer or not gemini_ready or not (asr_audio and asr_audio.is_file()),
             help=f"{gemini_status} Sends this segment's audio to Gemini.",
         ):
             try:
@@ -1355,7 +1534,7 @@ def _render_review():
         if st.button(
             "Transcribe this segment with Jais-ASR",
             key=f"transcribe_jais_{sid}",
-            disabled=not reviewer or not jais_ready or not (asr_audio and asr_audio.is_file()),
+            disabled=review_route != "Transcript issues" or not reviewer or not jais_ready or not (asr_audio and asr_audio.is_file()),
             help=f"{jais_status} Runs locally; audio is sent to your local Jais-ASR server.",
         ):
             try:
@@ -1368,31 +1547,49 @@ def _render_review():
                 st.error(f"Could not transcribe {sid} with Jais-ASR: {exc}")
 
     picks = st.columns(5)
-    if picks[0].button("Use Model A", key=f"use_a_{sid}", use_container_width=True):
+    if picks[0].button("Use Model A", key=f"use_a_{sid}", disabled=review_route != "Transcript issues", use_container_width=True):
         st.session_state[text_key] = clip.get("asr_a_text") or ""
         st.rerun()
-    if picks[1].button("Use Model B", key=f"use_b_{sid}", disabled=not clip.get("asr_b_text"), use_container_width=True):
+    if picks[1].button("Use Model B", key=f"use_b_{sid}", disabled=review_route != "Transcript issues" or not clip.get("asr_b_text"), use_container_width=True):
         st.session_state[text_key] = clip.get("asr_b_text") or ""
         st.rerun()
-    if picks[2].button("Use Gemma 4", key=f"use_c_{sid}", disabled=not clip.get("asr_c_text"), use_container_width=True):
+    if picks[2].button("Use Gemma 4", key=f"use_c_{sid}", disabled=review_route != "Transcript issues" or not clip.get("asr_c_text"), use_container_width=True):
         st.session_state[text_key] = clip.get("asr_c_text") or ""
         st.rerun()
-    if picks[3].button("Use Gemini", key=f"use_d_{sid}", disabled=not clip.get("asr_d_text"), use_container_width=True):
+    if picks[3].button("Use Gemini", key=f"use_d_{sid}", disabled=review_route != "Transcript issues" or not clip.get("asr_d_text"), use_container_width=True):
         st.session_state[text_key] = clip.get("asr_d_text") or ""
         st.rerun()
-    if picks[4].button("Use Jais-ASR", key=f"use_f_{sid}", disabled=not clip.get("asr_f_text"), use_container_width=True):
+    if picks[4].button("Use Jais-ASR", key=f"use_f_{sid}", disabled=review_route != "Transcript issues" or not clip.get("asr_f_text"), use_container_width=True):
         st.session_state[text_key] = clip.get("asr_f_text") or ""
         st.rerun()
 
-    st.markdown("#### Human annotation")
+    st.markdown(
+        "#### Human annotation"
+        if review_route == "Transcript issues"
+        else "#### Audio-quality check"
+    )
     edit_cols = st.columns(2)
     with edit_cols[0]:
-        st.selectbox("Segment label", LABELS, key=label_key)
+        st.selectbox(
+            "Segment label", LABELS, key=label_key,
+            disabled=review_route != "Transcript issues",
+        )
     with edit_cols[1]:
         st.selectbox("Audio quality", QUALITIES, key=quality_key,
-                     format_func=lambda value: value or "Choose clean/noisy")
+                     format_func=lambda value: value or "Choose clean/noisy",
+                     disabled=review_route != "Audio quality checks")
         st.caption("Initial quality is clean at WADA SNR ≥20 dB; change it when listening shows otherwise.")
-    st.text_area("Final transcript", key=text_key, height=150)
+    st.text_area(
+        "Final transcript" if review_route == "Transcript issues" else "Final transcript (read-only in quality route)",
+        key=text_key,
+        height=150,
+        disabled=review_route != "Transcript issues",
+    )
+    if review_route == "Transcript issues" and clip.get("vote_status") != "accepted":
+        st.caption(
+            "This draft contains only words with at least 3 matching votes. "
+            "Fill in unresolved words from the audio or choose a complete model transcript before saving."
+        )
     speaker_turns = clip.get("speaker_turns") or []
     with st.expander(f"Speaker turns · {len(speaker_turns)} detected", expanded=bool(speaker_turns)):
         if not speaker_turns:
@@ -1424,7 +1621,7 @@ def _render_review():
             if st.button(
                 "Save speaker-turn corrections",
                 key=f"save_speaker_turns_{sid}",
-                disabled=not reviewer,
+                disabled=not reviewer or review_route != "Transcript issues",
             ):
                 try:
                     rs.save_speaker_turns(video_id, sid, edited_turns, reviewer, metadata_dir=META)
@@ -1435,29 +1632,52 @@ def _render_review():
     if clip.get("gemma_msa_text"):
         st.markdown(f"**Saved MSA suggestion:** {html.escape(clip['gemma_msa_text'])}")
 
-    action_cols = st.columns([2, 1, 1, 1, 1])
-    save = action_cols[0].button(
-        "Save & next pending", type="primary", key=f"save_{sid}",
-        use_container_width=True, shortcut="Alt+S",
-    )
-    reject = action_cols[1].button(
-        "Mark difficult", key=f"reject_{sid}", use_container_width=True,
-        shortcut="Alt+D",
-    )
-    back = action_cols[2].button(
-        "Previous", key=f"back_{sid}", disabled=pos == 0,
-        use_container_width=True, shortcut="K",
-    )
-    skip = action_cols[3].button(
-        "Next", key=f"skip_{sid}", disabled=pos >= len(queue) - 1,
-        use_container_width=True, shortcut="J",
-    )
-    reopen = action_cols[4].button(
-        "Reopen", key=f"reopen_{sid}",
-        disabled=rs.status_of(decisions.get(sid)) == "pending",
-        use_container_width=True,
-    )
-    st.caption("Shortcuts: J next · K previous · Alt+S save and continue · Alt+D mark difficult. Shortcuts pause while you type in an input.")
+    save = reject = reopen = quality_save = quality_reopen = False
+    if review_route == "Audio quality checks":
+        action_cols = st.columns([2, 2, 1, 1])
+        quality_save = action_cols[0].button(
+            "Mark quality checked & next", type="primary",
+            key=f"quality_check_{sid}", disabled=not reviewer,
+            use_container_width=True,
+        )
+        quality_reopen = action_cols[1].button(
+            "Reopen quality check", key=f"quality_reopen_{sid}",
+            disabled=(not reviewer or clip.get("quality_check_status") != "checked"),
+            use_container_width=True,
+        )
+        back = action_cols[2].button(
+            "Previous", key=f"back_quality_{sid}", disabled=pos == 0,
+            use_container_width=True,
+        )
+        skip = action_cols[3].button(
+            "Next", key=f"skip_quality_{sid}", disabled=pos >= len(queue) - 1,
+            use_container_width=True,
+        )
+        st.caption("Quality-check actions update only quality status and reviewer attribution.")
+    else:
+        action_cols = st.columns([2, 1, 1, 1, 1])
+        save = action_cols[0].button(
+            "Save & next pending", type="primary", key=f"save_{sid}",
+            use_container_width=True, shortcut="Alt+S",
+        )
+        reject = action_cols[1].button(
+            "Mark difficult", key=f"reject_{sid}", use_container_width=True,
+            shortcut="Alt+D",
+        )
+        back = action_cols[2].button(
+            "Previous", key=f"back_{sid}", disabled=pos == 0,
+            use_container_width=True, shortcut="K",
+        )
+        skip = action_cols[3].button(
+            "Next", key=f"skip_{sid}", disabled=pos >= len(queue) - 1,
+            use_container_width=True, shortcut="J",
+        )
+        reopen = action_cols[4].button(
+            "Reopen", key=f"reopen_{sid}",
+            disabled=rs.status_of(decisions.get(sid)) == "pending",
+            use_container_width=True,
+        )
+        st.caption("Shortcuts: J next · K previous · Alt+S save and continue · Alt+D mark difficult. Shortcuts pause while you type in an input.")
 
     if back:
         st.session_state["review_pos"] = max(0, pos - 1)
@@ -1465,13 +1685,49 @@ def _render_review():
     if skip:
         st.session_state["review_pos"] = min(len(queue) - 1, pos + 1)
         st.rerun()
-    if save or reject or reopen:
+    if quality_save or quality_reopen:
+        if not reviewer:
+            st.error("Enter your name in Review settings before saving a quality check.")
+        else:
+            new_quality_status = "pending" if quality_reopen else "checked"
+            try:
+                rs.save_quality_check(
+                    video_id,
+                    sid,
+                    new_quality_status,
+                    st.session_state[quality_key],
+                    reviewer,
+                    metadata_dir=META,
+                )
+                quality_queue_is_pending = show_status == "Pending checks"
+                if quality_queue_is_pending and quality_save:
+                    st.session_state["review_pos"] = max(0, min(pos, len(queue) - 1))
+                else:
+                    st.session_state["review_pos"] = max(0, min(pos + 1, len(queue) - 1))
+                st.session_state["review_notice"] = (
+                    f"Quality check {new_quality_status} for {sid}. Transcript review status was unchanged."
+                )
+                st.rerun()
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(str(exc))
+    elif save or reject or reopen:
         if not reviewer:
             st.error("Enter your name in Review settings before saving changes.")
         else:
             final_text = "" if reject else st.session_state[text_key]
             if not reject and not rs.clean_text(final_text):
                 st.error("Final transcript cannot be empty. Use Mark difficult if it is unrecoverable.")
+            elif (
+                not reject
+                and not reopen
+                and clip.get("vote_status") != "accepted"
+                and rs.clean_text(final_text) == rs.clean_text(clip.get("vote_text"))
+                and clip.get("vote_unresolved_words", 0)
+            ):
+                st.error(
+                    "The vote draft omits unresolved word slots. Add the missing words "
+                    "or choose a complete model transcript before saving."
+                )
             elif st.session_state[end_key] <= st.session_state[start_key]:
                 st.error("Segment end must be later than its start.")
             else:
@@ -1480,6 +1736,7 @@ def _render_review():
                 elif reject:
                     status = "rejected"
                 elif rs.clean_text(final_text) in {
+                    rs.clean_text(clip.get("vote_text")),
                     rs.clean_text(clip.get("asr_a_text")),
                     rs.clean_text(clip.get("asr_b_text")),
                     rs.clean_text(clip.get("asr_c_text")),
@@ -1567,17 +1824,35 @@ def _render_segments():
         clip for clip in clips
         if include_deleted or rs.status_of(clip) != "deleted"
     ]
-    browse_filters = st.columns([2, 1])
+    browse_filters = st.columns([2, 1, 1])
     segment_search = browse_filters[0].text_input(
         "Find a segment or transcript", key=f"browse_search_{video_id}",
         placeholder="Segment ID or transcript text",
     ).strip().casefold()
-    status_options = ["All statuses"] + sorted({rs.status_of(clip) for clip in browse_clips})
-    selected_status = browse_filters[1].selectbox(
-        "Review status", status_options, key=f"browse_status_{video_id}"
+    transcript_status_options = ["All transcript statuses"] + sorted(
+        {rs.status_of(clip) for clip in browse_clips}
     )
-    if selected_status != "All statuses":
-        browse_clips = [clip for clip in browse_clips if rs.status_of(clip) == selected_status]
+    selected_transcript_status = browse_filters[1].selectbox(
+        "Transcript status", transcript_status_options,
+        key=f"browse_transcript_status_{video_id}"
+    )
+    quality_status_options = ["All quality statuses"] + sorted({
+        clip.get("quality_check_status") or "not_required" for clip in browse_clips
+    })
+    selected_quality_status = browse_filters[2].selectbox(
+        "Quality check", quality_status_options,
+        key=f"browse_quality_status_{video_id}"
+    )
+    if selected_transcript_status != "All transcript statuses":
+        browse_clips = [
+            clip for clip in browse_clips
+            if rs.status_of(clip) == selected_transcript_status
+        ]
+    if selected_quality_status != "All quality statuses":
+        browse_clips = [
+            clip for clip in browse_clips
+            if (clip.get("quality_check_status") or "not_required") == selected_quality_status
+        ]
     if segment_search:
         browse_clips = [
             clip for clip in browse_clips
@@ -1638,7 +1913,8 @@ def _render_segments():
     st.caption(
         f"{start:.3f}–{end:.3f}s · "
         f"{clip.get('label') or clip.get('region_label') or 'unlabeled'} · "
-        f"Review: {rs.status_of(clip)}"
+        f"Transcript: {rs.status_of(clip)} · "
+        f"Quality check: {clip.get('quality_check_status') or 'not_required'}"
     )
     boundary_method = clip.get("boundary_method") or "unknown"
     boundary_name = {
@@ -1716,7 +1992,10 @@ def _render_segments():
             "start": item.get("start_sec"),
             "end": item.get("end_sec"),
             "label": item.get("label") or item.get("region_label"),
-            "review_status": rs.status_of(item),
+            "Transcript review": rs.status_of(item),
+            "Quality check": item.get("quality_check_status") or "not_required",
+            "Quality flags": ", ".join(item.get("quality_flags") or []),
+            "Transcript normalization notes": ", ".join(item.get("normalization_flags") or []),
             "Model A": item.get("asr_a_text"),
             "Model B": item.get("asr_b_text"),
             "Model C · Gemma 4": item.get("asr_c_text"),
