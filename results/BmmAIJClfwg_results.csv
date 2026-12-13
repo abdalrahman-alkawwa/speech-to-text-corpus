@@ -1,0 +1,2 @@
+﻿Video id,Model A WER,Model A CER,Model A Substitutions/Deletions/Insertions,Model B WER,Model B CER,Model B Substitutions/Deletions/Insertions,Model C WER,Model C CER,Model C Substitutions/Deletions/Insertions,Model D WER,Model D CER,Model D Substitutions/Deletions/Insertions,Model F WER,Model F CER,Model F Substitutions/Deletions/Insertions
+BmmAIJClfwg,0.1028,0.0405,56/10/1,0.0383,0.0188,18/2/5,0.1089,0.0427,57/9/5,0.0337,0.015,17/2/3,0.0491,0.0218,26/0/6

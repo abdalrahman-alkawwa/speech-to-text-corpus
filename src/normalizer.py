@@ -18,7 +18,7 @@ language, so the remaining differences are real ones. It is purely rule-based
 (no model, no randomness), idempotent, and NEVER overwrites raw text: results go
 into separate *_text_norm fields.
 
-The rules (norm_v3)
+The rules (norm_v4)
 -------------------
  1. Unicode NFKC (folds Arabic presentation forms such as the lam-alef ligature).
  2. Remove invisible direction/format characters, tatweel (ـ) and all diacritics.
@@ -29,6 +29,8 @@ The rules (norm_v3)
  6. Arabic-only whole numbers -> Arabic words (0 .. 999,999,999), e.g. 70 -> سبعين.
     A number glued to Arabic letters is glued to its words:  بال70 -> بالسبعين.
     Numbers starting with 0 (phone numbers) and numbers of 10+ digits are read digit by digit.
+    Common spelling variants for 8 (ثمانيه, ثماني, تماني, تمانيه) map to ثمانيه;
+    a preceding ب is retained as a separate token (بتماني -> ب ثمانيه).
     Decimals: 3.5 -> ثلاثة فاصل خمسة (fraction read digit by digit) and flagged "decimal_number".
  7. English numbers remain numeric, percent becomes "percent", and Latin text is lowercased.
     Arabic-English mixed text keeps numbers numeric if it contains Latin words.
@@ -39,9 +41,9 @@ What it does NOT do (flagged instead)
 -------------------------------------
 Digits glued to Latin letters (mp3) and English words are left as they are and reported
 in `norm_flags` ("digits_left", "latin_text"); decimals are converted but flagged
-("decimal_number"), because their reading is a convention.  Stage 9/10 can treat flagged
-clips with care.  Number words follow standard written Arabic (oblique forms:
-سبعين, اثنين); an engine that writes a dialect spelling will still differ on numbers.
+("decimal_number"), because their reading is a convention. Stage 9/10 can treat flagged
+clips with care. Common spellings of 8 are canonicalized; other dialect number spellings
+may still differ.
 
 Usage (PowerShell, repository root):
     python src/normalizer.py                       # every metadata/*_transcripts.json
@@ -63,7 +65,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 METADATA_DIR = PROJECT_ROOT / "metadata"
 
-NORM_VERSION = "norm_v3_all_models_shared_waw"
+NORM_VERSION = "norm_v4_number_eight_variants"
 TEXT_FIELDS = tuple(f"asr_{letter}_text" for letter in "abcdef")
 _ARABIC_LANGUAGE_CODES = {"ar", "eg"}  # ar-EG collapses to ar; Jais uses EG.
 
@@ -198,6 +200,22 @@ def _expand_numbers(text: str) -> str:
     return re.sub(r"[0-9]+", repl, text)
 
 
+_EIGHT_WORD_FORMS = {"ثمانيه", "ثماني", "تماني", "تمانيه"}
+
+
+def _canonicalize_eight_word_forms(text: str) -> str:
+    """Make common written/dialect forms of 8 vote alike without dropping ب."""
+    canonical: List[str] = []
+    for token in text.split():
+        if token in _EIGHT_WORD_FORMS:
+            canonical.append("ثمانيه")
+        elif token.startswith("ب") and token[1:] in _EIGHT_WORD_FORMS:
+            canonical.extend(("ب", "ثمانيه"))
+        else:
+            canonical.append(token)
+    return " ".join(canonical)
+
+
 def canonicalize_arabic_waw_spacing(text: Optional[str]) -> Optional[str]:
     """Join a standalone Arabic conjunction و to the following Arabic word.
 
@@ -269,6 +287,8 @@ def _normalize(
     else:
         had_decimal = False
     s = _map_chars(s)                                          # the number words need the same spelling rules
+    if arabic_rules:
+        s = _canonicalize_eight_word_forms(s)
     s = re.sub(r"[^\w\s]|_", " ", s)                           # punctuation / symbols -> space
     s = re.sub(r"\s+", " ", s).strip()
     s = canonicalize_arabic_waw_spacing(s) or ""

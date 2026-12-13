@@ -247,6 +247,7 @@ def ensure_csv(
         has_speaker_turns = bool(record.get("speaker_turns"))
         has_saved_human_work = bool(
             clean_text(previous.get("final_transcript"))
+            or clean_text(previous.get("gemma_msa_text"))
             or clean_text(previous.get("changed_by"))
             or previous.get("review_status") in ("accepted", "corrected", "rejected")
         )
@@ -306,8 +307,9 @@ def ensure_csv(
             "speaker_reviewed_by": "",
             "gemma_msa_text": record.get("gemma_msa_text", ""),
             "gemma_msa_model": record.get("gemma_msa_model", ""),
-            # The automatic transcript contains only words with at least three
-            # matching votes. A reviewer fills the unresolved gaps before accepting.
+            # The automatic transcript contains only words with a strict
+            # majority of successful model outputs. A reviewer fills unresolved
+            # gaps before accepting.
             "final_transcript": record.get("vote_text", ""),
             "human_reviewed_by": "",
             "status": _corpus_status(record.get("vote_status")),
@@ -386,6 +388,10 @@ def ensure_csv(
                 "quality_checked_at",
             ):
                 if field in previous:
+                    if field == "speaker_turns_json" and previous.get(field) in ("", "[]", None):
+                        # A blank/empty legacy CSV value must not hide newly
+                        # generated diarization turns from the transcript JSON.
+                        continue
                     if field in ("quality_check_status", "quality_checked_by", "quality_checked_at") and not same_quality_flags:
                         continue
                     if field in (
@@ -399,7 +405,7 @@ def ensure_csv(
                         continue
                     if field == "final_transcript" and not has_human_decision:
                         # Refresh the auto-generated transcript, including its
-                        # partial form when some word slots have fewer than 3 votes.
+                        # partial form when some word slots lack a strict majority.
                         continue
                     row[field] = previous[field]
 
@@ -867,7 +873,7 @@ def save_msa_mapping(
     model_id: str,
     metadata_dir: Path = METADATA_DIR,
 ) -> None:
-    """Store an MSA suggestion for a saved, human-reviewed final transcript."""
+    """Store an MSA suggestion for any saved segment, regardless of review status."""
     if not clean_text(msa_text):
         raise ValueError("Gemma returned an empty MSA suggestion; nothing was saved.")
     path = csv_path(video_id, metadata_dir)
@@ -875,15 +881,41 @@ def save_msa_mapping(
     for row in rows:
         if row.get("segment_id") != segment_id:
             continue
-        if row.get("review_status") not in ("accepted", "corrected") or not row.get("human_reviewed_by"):
-            raise ValueError("Save a human review decision before generating an MSA suggestion.")
-        if not clean_text(row.get("final_transcript")):
-            raise ValueError("The reviewed final transcript is empty.")
         row["gemma_msa_text"] = clean_text(msa_text) or ""
         row["gemma_msa_model"] = model_id
         _write_csv(path, rows)
         return
-    raise KeyError(f"Segment {segment_id} was not found in {path.name}")
+
+    # Untouched segments are intentionally omitted from the review CSV. Create
+    # a lightweight pending row so their MSA result still persists across CSV
+    # refreshes without implying that transcript review was completed.
+    transcripts_path = Path(metadata_dir) / f"{video_id}_transcripts.json"
+    segments_path = Path(metadata_dir) / f"{video_id}_segments.json"
+    transcripts = _load_json(transcripts_path) if transcripts_path.exists() else []
+    segments = _load_json(segments_path) if segments_path.exists() else []
+    transcript = next((item for item in transcripts if item.get("segment_id") == segment_id), {})
+    segment = next((item for item in segments if item.get("segment_id") == segment_id), {})
+    if not transcript and not segment:
+        raise KeyError(f"Segment {segment_id} was not found in {path.name} or its metadata JSON")
+
+    start = segment.get("start_sec", transcript.get("start_sec", ""))
+    end = segment.get("end_sec", transcript.get("end_sec", ""))
+    row = {column: "" for column in CSV_COLUMNS}
+    row.update({
+        "start": start,
+        "end": end,
+        "label": segment.get("region_label", transcript.get("region_label", "")),
+        "segment_id": segment_id,
+        "audio_file": segment.get("audio_path", transcript.get("audio_path", "")),
+        "status": "pending",
+        "review_status": "pending",
+        "automatic_status": "pending",
+        "quality_check_status": "not_required",
+        "gemma_msa_text": clean_text(msa_text) or "",
+        "gemma_msa_model": model_id,
+    })
+    rows.append(row)
+    _write_csv(path, rows)
 
 
 def save_asr_results(

@@ -66,7 +66,7 @@ METADATA_DIR = PROJECT_ROOT / "metadata"
 # The same browser session used by the local yt-dlp diagnostic. Set this to an
 # empty string to disable browser cookies, or to another supported browser name.
 YTDLP_COOKIES_FROM_BROWSER = os.environ.get(
-    "YTDLP_COOKIES_FROM_BROWSER", "brave"
+    "YTDLP_COOKIES_FROM_BROWSER", "chrome"
 ).strip()
 
 
@@ -75,6 +75,20 @@ def _browser_cookie_options() -> Dict[str, Any]:
     if not YTDLP_COOKIES_FROM_BROWSER:
         return {}
     return {"cookiesfrombrowser": (YTDLP_COOKIES_FROM_BROWSER,)}
+
+
+def _is_cookie_database_error(error: Exception) -> bool:
+    """Identify yt-dlp failures caused by an inaccessible browser cookie DB."""
+    message = str(error).casefold()
+    return (
+        "could not copy" in message and "cookie database" in message
+    ) or "failed to load cookies" in message
+
+
+def _without_browser_cookies(options: Dict[str, Any]) -> Dict[str, Any]:
+    retry_options = dict(options)
+    retry_options.pop("cookiesfrombrowser", None)
+    return retry_options
 
 
 def get_ytdlp_version() -> str:
@@ -105,12 +119,23 @@ def fetch_video_metadata(url: str) -> Dict[str, Any]:
         **_browser_cookie_options(),
     }
 
-    # Initialize yt-dlp with our options
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        # extract_info queries the platform API and returns raw metadata
-        info = ydl.extract_info(url, download=False)
-        # sanitize_info removes un-serializable objects (e.g. callables, file handles)
-        return ydl.sanitize_info(info)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            # extract_info queries the platform API and returns raw metadata
+            info = ydl.extract_info(url, download=False)
+            # sanitize_info removes unserializable objects (e.g. callables, file handles)
+            return ydl.sanitize_info(info)
+    except yt_dlp.utils.DownloadError as exc:
+        if not ydl_opts.get("cookiesfrombrowser") or not _is_cookie_database_error(exc):
+            raise
+        print(
+            f"[ingest] Could not read {YTDLP_COOKIES_FROM_BROWSER} cookies; "
+            "retrying metadata lookup without browser cookies."
+        )
+        retry_opts = _without_browser_cookies(ydl_opts)
+        with yt_dlp.YoutubeDL(retry_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            return ydl.sanitize_info(info)
 
 
 def sanitize_title(title: str, max_length: int = 50) -> str:
@@ -189,8 +214,22 @@ def download_audio(url: str, stem: str, id: str) -> Path:
             **_browser_cookie_options(),
         }
 
-        with yt_dlp.YoutubeDL(ydl_download_opts) as ydl:
-            ydl.download([url])
+        try:
+            with yt_dlp.YoutubeDL(ydl_download_opts) as ydl:
+                ydl.download([url])
+        except yt_dlp.utils.DownloadError as exc:
+            if (
+                not ydl_download_opts.get("cookiesfrombrowser")
+                or not _is_cookie_database_error(exc)
+            ):
+                raise
+            print(
+                f"[ingest] Could not read {YTDLP_COOKIES_FROM_BROWSER} cookies; "
+                "retrying media download without browser cookies."
+            )
+            retry_opts = _without_browser_cookies(ydl_download_opts)
+            with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                ydl.download([url])
 
         raw_path = find_existing_raw_file(id)
 

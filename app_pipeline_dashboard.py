@@ -6,6 +6,7 @@ import base64
 import json
 import sys
 import csv
+import hashlib
 import math
 import re
 import time
@@ -196,6 +197,172 @@ def _vote_preview_html(slots):
         "padding:.65rem .8rem;border:1px solid rgba(128,128,128,.35);border-radius:8px'>"
         + " ".join(pieces)
         + "</div>"
+    )
+
+
+def _rebuild_vote_draft(text_key, resolution_key, vote_slots):
+    resolutions = st.session_state.get(resolution_key, {})
+    proposed_words = []
+    for index, slot in enumerate(vote_slots):
+        if slot.get("resolved"):
+            token = slot.get("consensus_token") or ""
+        elif index in resolutions:
+            token = resolutions[index].get("text", "")
+        else:
+            # Keep the proposal readable while unresolved words still show a
+            # model's leading choice. The word remains visibly marked as a
+            # conflict in the proposal above.
+            token = slot.get("leading_token") or ""
+        proposed_words.extend(str(token).split())
+    st.session_state[text_key] = " ".join(proposed_words)
+
+
+def _apply_vote_choice(text_key, resolution_key, slot_index, token, vote_slots):
+    resolutions = st.session_state.setdefault(resolution_key, {})
+    resolutions[slot_index] = {"text": token or ""}
+    st.session_state[f"word_resolution_error_{resolution_key}"] = ""
+    _rebuild_vote_draft(text_key, resolution_key, vote_slots)
+
+
+def _apply_vote_choice_widget(text_key, resolution_key, slot_index, choice_key, alternative_map, vote_slots):
+    choice = st.session_state.get(choice_key)
+    if choice in (None, "Choose an option…", "Type a corrected word"):
+        return
+    _apply_vote_choice(
+        text_key, resolution_key, slot_index,
+        alternative_map.get(choice, ""), vote_slots,
+    )
+
+
+def _apply_custom_vote_word(text_key, resolution_key, slot_index, choice_key, input_key, vote_slots):
+    if st.session_state.get(choice_key) != "Type a corrected word":
+        return
+    value = str(st.session_state.get(input_key) or "").strip()
+    if len(value.split()) != 1:
+        st.session_state[f"word_resolution_error_{resolution_key}"] = (
+            "Enter one word; the final transcript updates when the correction is a single word."
+            if value else ""
+        )
+        return
+    _apply_vote_choice(text_key, resolution_key, slot_index, value, vote_slots)
+
+
+def _vote_proposal_controls(slots, segment_id, text_key, enabled=True):
+    """Render the vote sentence as clickable word cells and resolve conflicts inline."""
+    if not slots:
+        st.markdown(_vote_preview_html(slots), unsafe_allow_html=True)
+        return
+
+    selected_slot_key = f"selected_word_conflict_{segment_id}"
+    resolution_key = f"word_resolutions_{segment_id}"
+    st.session_state.setdefault(resolution_key, {})
+    with st.container(border=True):
+        for row_start in range(0, len(slots), 8):
+            row = slots[row_start:row_start + 8]
+            columns = st.columns(len(row))
+            # Arabic is read right-to-left, so the first word in each row is
+            # placed in its rightmost cell.
+            for column, (slot_index, slot) in zip(
+                reversed(columns), enumerate(row, start=row_start)
+            ):
+                token = slot.get("consensus_token")
+                if slot.get("resolved"):
+                    shown = token if token is not None else "〔omitted〕"
+                    color = "#8ee0d1" if token is not None else "#8692a5"
+                    column.markdown(
+                        f"<div dir='rtl' style='text-align:center;color:{color};"
+                        f"padding:.45rem .15rem'>{html.escape(str(shown))}</div>",
+                        unsafe_allow_html=True,
+                    )
+                    continue
+
+                alternatives = slot.get("alternatives", [])
+                alternative_tokens = [
+                    str(item.get("token") or "∅") for item in alternatives
+                ]
+                button_label = "〔" + " / ".join(alternative_tokens) + "〕"
+                votes_help = " · ".join(
+                    f"{model}: {value or '∅'}"
+                    for model, value in (slot.get("model_tokens") or {}).items()
+                )
+                if column.button(
+                    button_label,
+                    key=f"select_conflict_{segment_id}_{slot_index}",
+                    type="primary" if st.session_state.get(selected_slot_key) == slot_index else "secondary",
+                    use_container_width=True,
+                    disabled=not enabled,
+                    help=votes_help or "Click to resolve this word.",
+                ):
+                    st.session_state[selected_slot_key] = slot_index
+
+    unresolved_slots = [
+        (index, slot) for index, slot in enumerate(slots)
+        if not slot.get("resolved")
+    ]
+    if not unresolved_slots:
+        return
+
+    selected_slot_index = st.session_state.get(selected_slot_key)
+    slot_by_index = dict(enumerate(slots))
+    if selected_slot_index not in slot_by_index or slot_by_index[selected_slot_index].get("resolved"):
+        st.caption("Click a highlighted word in the proposal above to choose its replacement.")
+        return
+
+    selected_slot = slot_by_index[selected_slot_index]
+    st.caption(
+        f"Word {selected_slot_index + 1} · " + " · ".join(
+            f"{model}: {token or '∅'}"
+            for model, token in (selected_slot.get("model_tokens") or {}).items()
+        )
+    )
+    alternative_map = {}
+    for alternative in selected_slot.get("alternatives", []):
+        token = alternative.get("token")
+        label = (
+            f"Use ‘{token}’ ({alternative.get('votes', 0)} vote(s))"
+            if token else f"Omit this word ({alternative.get('votes', 0)} vote(s))"
+        )
+        alternative_map[label] = token
+    choice_placeholder = "Choose an option…"
+    choice_labels = [choice_placeholder, *alternative_map, "Type a corrected word"]
+    choice_key = f"conflict_choice_{segment_id}_{selected_slot_index}"
+    if (
+        choice_key in st.session_state
+        and selected_slot_index not in st.session_state[resolution_key]
+    ):
+        # Older app sessions may have initialized this widget to the first
+        # alternative. Reset uncommitted choices so selecting that option now
+        # triggers its on_change callback immediately.
+        st.session_state[choice_key] = choice_placeholder
+    st.selectbox(
+        "Choose a model word or enter a correction",
+        choice_labels,
+        key=choice_key,
+        disabled=not enabled,
+        on_change=_apply_vote_choice_widget,
+        args=(text_key, resolution_key, selected_slot_index, choice_key, alternative_map, slots),
+    )
+    if st.session_state.get(choice_key) == "Type a corrected word":
+        input_key = f"conflict_custom_word_{segment_id}_{selected_slot_index}"
+        st.text_input(
+            "Correct word",
+            key=input_key,
+            placeholder="Enter one word",
+            disabled=not enabled,
+            on_change=_apply_custom_vote_word,
+            args=(text_key, resolution_key, selected_slot_index, choice_key, input_key, slots),
+        )
+    resolution_error = st.session_state.get(f"word_resolution_error_{resolution_key}")
+    if resolution_error:
+        st.warning(resolution_error)
+    saved_resolution = st.session_state[resolution_key].get(selected_slot_index)
+    if saved_resolution is not None:
+        st.caption(
+            f"Final transcript updated with: {saved_resolution.get('text') or 'omitted'}"
+        )
+    st.caption(
+        "Choosing a word updates the Final transcript box immediately. "
+        "Use Save & next to commit your transcript review."
     )
 
 
@@ -507,6 +674,16 @@ def _render_pipeline():
                 "Cuts prefer pauses and Whisper word boundaries. Short natural speech regions "
                 "can remain shorter, and a region with no safe cut can exceed the maximum."
             )
+            if segment_max_duration_sec and segment_max_duration_sec > 30:
+                st.warning(
+                    "Gemma 4 accepts audio clips up to 30 seconds. If Gemma is selected, "
+                    "set the maximum segment length to 30 seconds or less."
+                )
+            else:
+                st.caption(
+                    "Gemma 4 accepts audio clips up to 30 seconds. Even with a lower "
+                    "maximum, a segment may exceed it when no safe cut is found."
+                )
             st.divider()
             with st.form("pipeline_form", clear_on_submit=False):
                 source = st.text_input(
@@ -574,18 +751,6 @@ def _render_pipeline():
                     ),
                 )
                 st.caption(f"Jais-ASR setup: {jais_status}")
-                cloud_asr_limit = 20
-                if run_gemini_asr or run_jais_asr:
-                    cloud_asr_limit = st.number_input(
-                        "Maximum segments per optional comparison model",
-                        min_value=1,
-                        max_value=10000,
-                        value=20,
-                        step=1,
-                        help=(
-                            "Limits the number of extra model comparisons in this run."
-                        ),
-                    )
                 run_diarization = st.checkbox(
                     "Identify speakers and transcribe each speaker turn",
                     value=False,
@@ -692,7 +857,6 @@ def _render_pipeline():
                     run_gemma_asr=run_gemma_asr,
                     run_gemini_asr=run_gemini_asr,
                     run_jais_asr=run_jais_asr,
-                    cloud_asr_limit=int(cloud_asr_limit),
                     run_diarization=run_diarization,
                     segment_min_duration_sec=float(segment_min_duration_sec),
                     segment_max_duration_sec=float(segment_max_duration_sec),
@@ -995,155 +1159,6 @@ def _render_review():
     if notice:
         st.success(notice)
 
-    reviewed_transcripts = [
-        {"segment_id": item["segment_id"], "text": rs.clean_text(item.get("final_transcript")) or ""}
-        for item in clips
-        if item.get("review_status") in ("accepted", "corrected")
-        and item.get("human_reviewed_by")
-        and rs.clean_text(item.get("final_transcript"))
-    ]
-    reviewed_clip_by_id = {
-        item["segment_id"]: item for item in clips
-        if item.get("review_status") in ("accepted", "corrected")
-        and item.get("human_reviewed_by")
-        and rs.clean_text(item.get("final_transcript"))
-    }
-    with st.expander("Optional: map a reviewed final transcript to MSA"):
-        reviewed_ids = list(reviewed_clip_by_id)
-        selected_reviewed_id = st.selectbox(
-            "Reviewed segment",
-            reviewed_ids,
-            key=f"msa_segment_{video_id}",
-            format_func=lambda segment_id: (
-                f"{segment_id} · {reviewed_clip_by_id[segment_id].get('start', '')}–"
-                f"{reviewed_clip_by_id[segment_id].get('end', '')}s"
-            ),
-            disabled=not reviewed_ids,
-            placeholder="No human-reviewed final transcripts yet",
-        )
-        if selected_reviewed_id:
-            selected_reviewed = reviewed_clip_by_id[selected_reviewed_id]
-            selected_final = rs.clean_text(selected_reviewed.get("final_transcript")) or ""
-            st.markdown(f"**Reviewed final transcript:** {html.escape(selected_final)}")
-            if selected_reviewed.get("gemma_msa_text"):
-                st.markdown(f"**Saved MSA suggestion:** {html.escape(selected_reviewed['gemma_msa_text'])}")
-                if selected_reviewed.get("gemma_msa_model"):
-                    st.caption(f"Model: {html.escape(selected_reviewed['gemma_msa_model'])}")
-            if st.button(
-                "Generate MSA equivalent",
-                key=f"generate_msa_{video_id}_{selected_reviewed_id}",
-            ):
-                processor = model = None
-                assistant = None
-                try:
-                    from src import arabic_assistant as assistant
-                    with st.spinner("Loading Gemma 4 and mapping this transcript to MSA…"):
-                        processor, model, model_id = assistant.load_model()
-                        msa_text = assistant.rewrite_to_msa(
-                            processor, model, selected_final
-                        )
-                    rs.save_msa_mapping(
-                        video_id, selected_reviewed_id, msa_text, model_id, META
-                    )
-                    st.session_state["review_notice"] = (
-                        f"MSA suggestion saved for {selected_reviewed_id}."
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not generate the MSA suggestion: {exc}")
-                finally:
-                    if assistant is not None:
-                        assistant.unload_model(model)
-                    processor = model = None
-
-    summary_path = META / f"{video_id}_review_summary.json"
-    with st.expander("Optional: summarize human-reviewed final transcripts"):
-        st.caption(
-            f"Uses {len(reviewed_transcripts)} saved accepted/corrected final transcripts. "
-            "It does not run during transcription or MSA mapping."
-        )
-        if st.button(
-            "Generate or refresh Arabic summary",
-            key=f"generate_review_summary_{video_id}",
-            disabled=not reviewed_transcripts,
-        ):
-            processor = model = None
-            assistant = None
-            try:
-                from src import arabic_assistant as assistant
-                with st.spinner("Loading Gemma 4 and summarizing reviewed transcripts…"):
-                    processor, model, model_id = assistant.load_model()
-                    summary_text = assistant.summarize_reviewed_transcripts(
-                        reviewed_transcripts, processor, model
-                    )
-                summary_data = {
-                    "model": model_id,
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
-                    "source_transcripts": reviewed_transcripts,
-                    "summary": summary_text,
-                }
-                summary_path.write_text(
-                    json.dumps(summary_data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                st.success("Arabic summary saved from the reviewed final transcripts.")
-            except Exception as exc:
-                st.error(f"Could not generate the Arabic summary: {exc}")
-            finally:
-                if assistant is not None:
-                    assistant.unload_model(model)
-                processor = model = None
-        if summary_path.exists():
-            try:
-                saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
-                current_snapshot = json.dumps(reviewed_transcripts, ensure_ascii=False, sort_keys=True)
-                saved_snapshot = json.dumps(
-                    saved_summary.get("source_transcripts", []), ensure_ascii=False, sort_keys=True
-                )
-                if current_snapshot != saved_snapshot:
-                    st.warning("Reviewed transcripts changed since this summary was generated. Refresh it to include the latest text.")
-                st.markdown(saved_summary.get("summary") or "No summary was generated.")
-                st.download_button(
-                    "Download reviewed-transcript summary JSON",
-                    data=summary_path.read_bytes(),
-                    file_name=summary_path.name,
-                    mime="application/json",
-                    key=f"download_review_summary_{video_id}",
-                )
-            except (OSError, json.JSONDecodeError) as exc:
-                st.warning(f"Could not load the saved summary: {exc}")
-
-    mapped_msa_rows = [
-        {
-            "Segment": item["segment_id"],
-            "Reviewed final transcript": item.get("final_transcript") or "",
-            "MSA equivalent": item.get("gemma_msa_text") or "",
-            "Model": item.get("gemma_msa_model") or "",
-        }
-        for item in clips
-        if rs.clean_text(item.get("gemma_msa_text"))
-    ]
-    with st.expander(f"Generated MSA mappings ({len(mapped_msa_rows)})"):
-        if mapped_msa_rows:
-            st.dataframe(
-                pd.DataFrame(mapped_msa_rows),
-                use_container_width=True,
-                hide_index=True,
-            )
-            msa_csv = io.StringIO()
-            writer = csv.DictWriter(msa_csv, fieldnames=list(mapped_msa_rows[0]))
-            writer.writeheader()
-            writer.writerows(mapped_msa_rows)
-            st.download_button(
-                "Download MSA mappings CSV",
-                data=msa_csv.getvalue().encode("utf-8-sig"),
-                file_name=f"{video_id}_msa_mappings.csv",
-                mime="text/csv",
-                key=f"download_msa_mappings_{video_id}",
-            )
-        else:
-            st.info("No MSA suggestions have been generated for this recording yet.")
-
     output_csv = rs.csv_path(video_id, META)
     if output_csv.exists():
         st.download_button(
@@ -1382,11 +1397,15 @@ def _render_review():
     with transcripts:
         vote_slots = clip.get("vote_word_slots") or []
         st.markdown("**Equal-weight consensus proposal · normalized words**")
-        st.markdown(_vote_preview_html(vote_slots), unsafe_allow_html=True)
+        _vote_proposal_controls(
+            vote_slots, sid, text_key,
+            enabled=review_route == "Transcript issues",
+        )
         st.caption(
-            "Only words with at least 3 matching votes enter the transcript. "
-            "Unresolved slots show their alternatives here and in the vote table. "
-            "Positions omitted by at least 3 models appear as 〔omitted〕."
+            "A word enters the transcript only with a strict majority of models "
+            "that produced a transcript for this segment (for example, 2 of 3). "
+            "Highlighted words are unresolved; click one to select a model's word "
+            "or type a correction. Majority omissions appear as 〔omitted〕."
         )
         with st.expander(f"Word-by-word model votes ({len(vote_slots)} slots)"):
             vote_rows = _vote_table_rows(vote_slots)
@@ -1587,7 +1606,7 @@ def _render_review():
     )
     if review_route == "Transcript issues" and clip.get("vote_status") != "accepted":
         st.caption(
-            "This draft contains only words with at least 3 matching votes. "
+            "This draft contains only words with a strict majority of successful model outputs. "
             "Fill in unresolved words from the audio or choose a complete model transcript before saving."
         )
     speaker_turns = clip.get("speaker_turns") or []
@@ -1796,6 +1815,282 @@ def _step_browse_segment(state_key, segment_ids, step):
         index = 0
     index = min(max(index + step, 0), len(segment_ids) - 1)
     st.session_state[state_key] = segment_ids[index]
+
+
+def _gemma_transcript_sources(clip):
+    sources = {}
+    source_fields = [
+        ("Saved final transcript", "final_transcript"),
+        ("Word-vote draft", "vote_text"),
+        ("Model A", "asr_a_text"),
+        ("Model B", "asr_b_text"),
+        ("Gemma ASR", "asr_c_text"),
+        ("Gemini ASR", "asr_d_text"),
+        ("Model E", "asr_e_text"),
+        ("Jais-ASR", "asr_f_text"),
+    ]
+    for label, field in source_fields:
+        text = rs.clean_text(clip.get(field))
+        if text:
+            sources[label] = text
+    return sources
+
+
+def _gemma_best_transcript(clip, sources):
+    final_text = sources.get("Saved final transcript")
+    if final_text and clip.get("human_reviewed_by"):
+        return "Saved final transcript", final_text
+    if "Word-vote draft" in sources:
+        return "Word-vote draft", sources["Word-vote draft"]
+    for label in ("Model A", "Model B", "Gemma ASR", "Gemini ASR", "Model E", "Jais-ASR"):
+        if label in sources:
+            return label, sources[label]
+    if final_text:
+        return "Saved final transcript", final_text
+    return "", ""
+
+
+def _render_gemma_tools():
+    st.title("Gemma tools")
+    st.caption(
+        "Run MSA mapping or summarization independently on any selected segment. "
+        "Transcript review status does not restrict these tools."
+    )
+    videos = _videos()
+    if not videos:
+        st.info("No transcript records yet. Run the pipeline first.")
+        return
+
+    video_id = st.selectbox(
+        "Recording", videos,
+        index=videos.index(st.session_state["active_video"])
+        if st.session_state.get("active_video") in videos else 0,
+        key="gemma_tools_video",
+    )
+    try:
+        clips = rs.load_clips(video_id, META, PROJECT_ROOT, include_unreviewed=True)
+    except (OSError, ValueError, KeyError) as exc:
+        st.error(f"Could not load this recording: {exc}")
+        return
+
+    include_deleted = st.checkbox(
+        "Include deleted segments", value=False, key=f"gemma_include_deleted_{video_id}"
+    )
+    available_clips = [
+        clip for clip in clips
+        if include_deleted or rs.status_of(clip) != "deleted"
+    ]
+    if not available_clips:
+        st.info("This recording has no active segments.")
+        return
+    clip_by_id = {clip["segment_id"]: clip for clip in available_clips}
+    display_segment = lambda sid: (
+        f"{sid} · {rs.status_of(clip_by_id[sid])} · "
+        f"{float(clip_by_id[sid].get('start_sec') or 0):.2f}–"
+        f"{float(clip_by_id[sid].get('end_sec') or 0):.2f}s"
+    )
+
+    msa_col, summary_col = st.columns(2, gap="large")
+    with msa_col:
+        st.subheader("Dialect to MSA")
+        st.caption("Choose one segment and a transcript source. This does not run summarization.")
+        msa_segment_id = st.selectbox(
+            "Segment", list(clip_by_id), key=f"gemma_msa_segment_{video_id}",
+            format_func=display_segment,
+        )
+        msa_clip = clip_by_id[msa_segment_id]
+        msa_sources = _gemma_transcript_sources(msa_clip)
+        msa_source_options = ["Best available transcript", *msa_sources]
+        msa_source = st.selectbox(
+            "Transcript source", msa_source_options,
+            key=f"gemma_msa_source_{video_id}_{msa_segment_id}",
+            help="Best available prefers a human-saved final transcript, then the word vote, then the first available model transcript.",
+        )
+        if msa_source == "Best available transcript":
+            resolved_source, default_text = _gemma_best_transcript(msa_clip, msa_sources)
+        else:
+            resolved_source, default_text = msa_source, msa_sources[msa_source]
+        msa_input = st.text_area(
+            f"Text to map · {resolved_source or 'no transcript available'}",
+            value=default_text,
+            height=150,
+            key=f"gemma_msa_input_{video_id}_{msa_segment_id}_{msa_source}",
+            placeholder="Paste or enter a transcript to map to MSA.",
+        )
+        if msa_clip.get("gemma_msa_text"):
+            st.markdown(f"**Saved MSA equivalent:** {html.escape(msa_clip['gemma_msa_text'])}")
+            if msa_clip.get("gemma_msa_model"):
+                st.caption(f"Model: {html.escape(msa_clip['gemma_msa_model'])}")
+        if st.button(
+            "Generate MSA equivalent", key=f"gemma_msa_run_{video_id}_{msa_segment_id}",
+            type="primary", disabled=not rs.clean_text(msa_input),
+        ):
+            processor = model = None
+            assistant = None
+            try:
+                from src import arabic_assistant as assistant
+                with st.spinner("Loading Gemma 4 and mapping this transcript to MSA…"):
+                    processor, model, model_id = assistant.load_model()
+                    msa_text = assistant.rewrite_to_msa(processor, model, msa_input)
+                rs.save_msa_mapping(video_id, msa_segment_id, msa_text, model_id, META)
+                st.success(f"MSA equivalent saved for {msa_segment_id}.")
+                st.markdown(f"**MSA equivalent:** {html.escape(msa_text)}")
+            except Exception as exc:
+                st.error(f"Could not generate the MSA equivalent: {exc}")
+            finally:
+                if assistant is not None:
+                    assistant.unload_model(model)
+
+    with summary_col:
+        st.subheader("Summarization")
+        st.caption("Choose one or more segments. This does not run MSA mapping.")
+        summary_segment_ids = st.multiselect(
+            "Segments to summarize", list(clip_by_id),
+            key=f"gemma_summary_segments_{video_id}",
+            format_func=display_segment,
+            placeholder="Select any active segments",
+        )
+        selected_summary_clips = [clip_by_id[sid] for sid in summary_segment_ids]
+        summary_sources_by_id = {
+            clip["segment_id"]: _gemma_transcript_sources(clip)
+            for clip in selected_summary_clips
+        }
+        common_source_labels = sorted({
+            label for sources in summary_sources_by_id.values() for label in sources
+        })
+        summary_source_options = ["Best available per segment", *common_source_labels]
+        summary_source = st.selectbox(
+            "Transcript source", summary_source_options,
+            key=f"gemma_summary_source_{video_id}",
+        )
+        summary_transcripts = []
+        skipped_summary_ids = []
+        for clip in selected_summary_clips:
+            sources = summary_sources_by_id[clip["segment_id"]]
+            if summary_source == "Best available per segment":
+                resolved_source, source_text = _gemma_best_transcript(clip, sources)
+            else:
+                resolved_source = summary_source
+                source_text = sources.get(summary_source, "")
+            if source_text:
+                summary_transcripts.append({
+                    "segment_id": clip["segment_id"],
+                    "source": resolved_source,
+                    "text": source_text,
+                })
+            else:
+                skipped_summary_ids.append(clip["segment_id"])
+        st.caption(f"Ready to summarize {len(summary_transcripts)} transcript(s).")
+        if skipped_summary_ids:
+            st.warning("No selected transcript source for: " + ", ".join(skipped_summary_ids))
+
+        if st.button(
+            "Generate Arabic summary", key=f"gemma_summary_run_{video_id}",
+            type="primary", disabled=not summary_transcripts,
+        ):
+            processor = model = None
+            assistant = None
+            try:
+                from src import arabic_assistant as assistant
+                with st.spinner("Loading Gemma 4 and summarizing the selected transcripts…"):
+                    processor, model, model_id = assistant.load_model()
+                    summary_text = assistant.summarize_transcripts(
+                        summary_transcripts, processor, model
+                    )
+                summary_path = META / f"{video_id}_gemma_summaries.json"
+                try:
+                    saved_summaries = json.loads(summary_path.read_text(encoding="utf-8"))
+                    if not isinstance(saved_summaries, list):
+                        saved_summaries = []
+                except (OSError, json.JSONDecodeError):
+                    saved_summaries = []
+                snapshot = json.dumps(summary_transcripts, ensure_ascii=False, sort_keys=True)
+                summary_id = hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:12]
+                summary_data = {
+                    "summary_id": summary_id,
+                    "model": model_id,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "source_transcripts": summary_transcripts,
+                    "summary": summary_text,
+                }
+                saved_summaries = [
+                    item for item in saved_summaries
+                    if item.get("summary_id") != summary_id
+                ]
+                saved_summaries.append(summary_data)
+                summary_path.write_text(
+                    json.dumps(saved_summaries, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                st.success("Arabic summary saved for the selected segments.")
+                st.markdown(summary_text)
+            except Exception as exc:
+                st.error(f"Could not generate the Arabic summary: {exc}")
+            finally:
+                if assistant is not None:
+                    assistant.unload_model(model)
+
+    mapped_msa_rows = [
+        {
+            "Segment": clip["segment_id"],
+            "Transcript": _gemma_best_transcript(
+                clip, _gemma_transcript_sources(clip)
+            )[1],
+            "MSA equivalent": clip.get("gemma_msa_text") or "",
+            "Model": clip.get("gemma_msa_model") or "",
+        }
+        for clip in available_clips
+        if rs.clean_text(clip.get("gemma_msa_text"))
+    ]
+    if mapped_msa_rows:
+        with st.expander(f"Saved MSA mappings ({len(mapped_msa_rows)})"):
+            st.dataframe(pd.DataFrame(mapped_msa_rows), use_container_width=True, hide_index=True)
+            msa_csv = io.StringIO()
+            writer = csv.DictWriter(msa_csv, fieldnames=list(mapped_msa_rows[0]))
+            writer.writeheader()
+            writer.writerows(mapped_msa_rows)
+            st.download_button(
+                "Download MSA mappings CSV", data=msa_csv.getvalue().encode("utf-8-sig"),
+                file_name=f"{video_id}_msa_mappings.csv", mime="text/csv",
+                key=f"gemma_download_msa_{video_id}",
+            )
+
+    summary_path = META / f"{video_id}_gemma_summaries.json"
+    if summary_path.exists():
+        try:
+            saved_summaries = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            saved_summaries = []
+        if saved_summaries:
+            st.markdown(f"### Saved summaries · {len(saved_summaries)}")
+            for summary in reversed(saved_summaries):
+                source_rows = summary.get("source_transcripts", [])
+                source_ids = ", ".join(item.get("segment_id", "") for item in source_rows)
+                with st.expander(f"{summary.get('generated_at', 'Saved summary')} · {source_ids}"):
+                    st.markdown(summary.get("summary") or "No summary text.")
+                    st.download_button(
+                        "Download summary JSON",
+                        data=json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8"),
+                        file_name=f"{video_id}_summary_{summary.get('summary_id', 'saved')}.json",
+                        mime="application/json",
+                        key=f"gemma_download_summary_{video_id}_{summary.get('summary_id', 'saved')}",
+                    )
+    legacy_summary_path = META / f"{video_id}_review_summary.json"
+    if legacy_summary_path.exists():
+        try:
+            legacy_summary = json.loads(legacy_summary_path.read_text(encoding="utf-8"))
+            if legacy_summary.get("summary"):
+                with st.expander("Earlier reviewed-transcript summary"):
+                    st.markdown(legacy_summary["summary"])
+                    st.download_button(
+                        "Download earlier summary JSON",
+                        data=legacy_summary_path.read_bytes(),
+                        file_name=legacy_summary_path.name,
+                        mime="application/json",
+                        key=f"gemma_download_legacy_summary_{video_id}",
+                    )
+        except (OSError, json.JSONDecodeError):
+            st.warning("The earlier reviewed-transcript summary could not be read.")
 
 
 def _render_segments():
@@ -2212,7 +2507,7 @@ with st.sidebar:
     st.caption("WORKSPACE NAVIGATION")
     page = st.radio(
         "Workspace",
-        ["Run pipeline", "Review and export", "Browse segments", "Audio analysis"],
+        ["Run pipeline", "Review and export", "Browse segments", "Gemma tools", "Audio analysis"],
         key="workspace_page",
         label_visibility="collapsed",
     )
@@ -2232,5 +2527,7 @@ elif page == "Review and export":
     _render_review()
 elif page == "Browse segments":
     _render_segments()
+elif page == "Gemma tools":
+    _render_gemma_tools()
 else:
     _render_analysis()

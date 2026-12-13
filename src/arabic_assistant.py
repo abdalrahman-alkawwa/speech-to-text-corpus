@@ -1,8 +1,4 @@
-"""Optional local LLM stage for Arabic dialect normalization and summaries.
-
-Raw ASR output and deterministic normalization remain untouched. The review
-workspace invokes MSA rewriting and post-review summarization independently.
-"""
+"""Optional local LLM functions for Arabic MSA rewriting and summarization."""
 
 import json
 import os
@@ -118,10 +114,10 @@ def summarize_text(processor, model, text: str, max_new_tokens: int = 192) -> st
     return _generate(processor, model, prompt, max_new_tokens)
 
 
-def summarize_reviewed_transcripts(
+def summarize_transcripts(
     transcripts: List[Dict[str, str]], processor, model
 ) -> str:
-    """Summarize final human-reviewed transcripts in bounded-size chunks."""
+    """Summarize selected transcripts in bounded-size chunks."""
     partial_summaries = []
     for start in range(0, len(transcripts), CHUNK_SIZE):
         chunk = transcripts[start:start + CHUNK_SIZE]
@@ -135,3 +131,10 @@ def summarize_reviewed_transcripts(
             for start in range(0, len(partial_summaries), 4)
         ]
     return partial_summaries[0] if partial_summaries else ""
+
+
+def summarize_reviewed_transcripts(
+    transcripts: List[Dict[str, str]], processor, model
+) -> str:
+    """Backward-compatible wrapper for older reviewed-transcript callers."""
+    return summarize_transcripts(transcripts, processor, model)

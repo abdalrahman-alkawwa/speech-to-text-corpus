@@ -177,6 +177,7 @@ def _archive_stale_outputs(
         "_review.csv",
         "_arabic_summary.json",
         "_review_summary.json",
+        "_gemma_summaries.json",
         "_diarization.json",
     ):
 
@@ -302,7 +303,6 @@ def run_pipeline(
     run_gemma_asr: bool = False,
     run_gemini_asr: bool = False,
     run_jais_asr: bool = False,
-    cloud_asr_limit: Optional[int] = 20,
     run_diarization: bool = False,
 ) -> dict:
     """
@@ -339,9 +339,6 @@ def run_pipeline(
     run_gemini_asr / run_jais_asr:
         Optionally compare Gemini with a local Jais-ASR server.
 
-    cloud_asr_limit:
-        Maximum number of segments sent to each optional comparison engine.
-
     segment_min_duration_sec / segment_max_duration_sec:
         Preferred duration range for exported speech segments. In strict
         word-boundary mode, a segment may exceed the maximum if no suitable
@@ -361,17 +358,6 @@ def run_pipeline(
 
     if segment_min_duration_sec <= 0 or segment_max_duration_sec <= segment_min_duration_sec:
         raise ValueError("Segment limits must satisfy 0 < minimum < maximum.")
-    if cloud_asr_limit is not None and cloud_asr_limit < 1:
-        raise ValueError("cloud_asr_limit must be positive or None.")
-
-    cloud_comparison_limit = cloud_asr_limit
-    if transcription_limit is not None:
-        cloud_comparison_limit = (
-            min(cloud_asr_limit, transcription_limit)
-            if cloud_asr_limit is not None
-            else transcription_limit
-        )
-
     transcriber.validate_optional_asr_setup(
         run_gemini=run_gemini_asr,
         run_jais_asr=run_jais_asr,
@@ -676,7 +662,7 @@ def run_pipeline(
                 report_stage("Stage 7/9 · comparing segments with local Jais-ASR · EG")
                 transcriber.transcribe_video_jais_asr(
                     video_id,
-                    limit=cloud_comparison_limit,
+                    limit=transcription_limit,
                     force=False,
                     language=transcription_language,
                 )
@@ -696,7 +682,7 @@ def run_pipeline(
                 try:
                     transcriber.transcribe_video_gemini(
                         video_id,
-                        limit=cloud_comparison_limit,
+                        limit=transcription_limit,
                         force=False,
                         language=transcription_language,
                     )
@@ -725,6 +711,13 @@ def run_pipeline(
                         min(len(diarized_segments), int(transcription_limit))
                         if transcription_limit is not None else len(diarized_segments)
                     )
+                    transcript_records = transcriber.load_records(transcripts_path)
+                    turn_languages = {
+                        record.get("segment_id"): (
+                            record.get("asr_a_language") or record.get("asr_b_language") or ""
+                        )
+                        for record in transcript_records
+                    }
                     whisper_for_turns = None
                     try:
                         whisper_for_turns = transcriber.load_whisper()
@@ -733,6 +726,7 @@ def run_pipeline(
                             diarized_segments[:turn_segment_count],
                             whisper_for_turns,
                             language=transcription_language,
+                            segment_languages=turn_languages,
                         )
                     finally:
                         if whisper_for_turns is not None:
@@ -750,7 +744,6 @@ def run_pipeline(
                     segments_manifest = METADATA_DIR / f"{video_id}_segments.json"
                     with segments_manifest.open("w", encoding="utf-8") as handle:
                         json.dump(diarized_segments, handle, ensure_ascii=False, indent=2)
-                    transcript_records = transcriber.load_records(transcripts_path)
                     segment_turns = {
                         segment["segment_id"]: segment.get("speaker_turns", [])
                         for segment in diarized_segments

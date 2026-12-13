@@ -115,6 +115,7 @@ def transcribe_turn_text(
     model,
     language: str = "auto",
     padding_sec: float = 0.12,
+    segment_languages: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Transcribe each speaker turn with an existing faster-whisper model."""
     from src.transcriber import transcribe_whisper
@@ -152,7 +153,12 @@ def transcribe_turn_text(
                     continue
                 crop_path = temp_dir / f"{segment.get('segment_id', 'segment')}_{turn_index:03d}.wav"
                 sf.write(str(crop_path), crop, sample_rate, subtype="PCM_16")
-                result = transcribe_whisper(model, crop_path, language=language)
+                turn_language = language
+                if turn_language == "auto":
+                    turn_language = (segment_languages or {}).get(
+                        segment.get("segment_id"), "auto"
+                    ) or "auto"
+                result = transcribe_whisper(model, crop_path, language=turn_language)
                 turn["text"] = result.get("asr_a_text", "")
                 turn["transcription_engine"] = "faster-whisper-large-v3-turbo"
                 turn["transcription_language"] = result.get("asr_a_language")

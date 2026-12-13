@@ -15,13 +15,53 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.normalizer import normalize_with_flags
 
 METADATA_DIR = PROJECT_ROOT / "metadata"
-VOTE_VERSION = "equal_weight_word_min3_v2"
-MIN_VOTES_PER_WORD = 3
-MIN_MODELS_FOR_ACCEPTANCE = MIN_VOTES_PER_WORD
+VOTE_VERSION = "equal_weight_strict_majority_v4_number_eight_variants"
+MIN_MODELS_FOR_ACCEPTANCE = 2
 MODEL_FIELDS = tuple(
     (letter.upper(), f"asr_{letter}_text", f"asr_{letter}_language", f"asr_{letter}_engine")
     for letter in "abcdef"
 )
+
+_TOKEN_PUNCTUATION = ".,،؛:!?؟…()[]{}<>\"'“”‘’"
+
+
+def _raw_spelling_votes(
+    record: Dict[str, Any], model_order: Sequence[str]
+) -> Dict[str, Counter]:
+    """Count each model's preferred raw spelling for every normalized word."""
+    spelling_votes: Dict[str, Counter] = defaultdict(Counter)
+    field_by_model = {
+        letter.upper(): (text_field, language_field)
+        for letter, text_field, language_field, _engine_field in MODEL_FIELDS
+    }
+    for model in model_order:
+        text_field, language_field = field_by_model[model]
+        raw_text = record.get(text_field)
+        language = record.get(language_field)
+        if not isinstance(raw_text, str):
+            continue
+        per_model: Dict[str, Counter] = defaultdict(Counter)
+        for raw_token in raw_text.split():
+            normalized, _flags = normalize_with_flags(raw_token, language=language)
+            normalized_tokens = (normalized or "").split()
+            # Expansions (for example, numeric strings converted to multiple
+            # Arabic words) do not have a one-to-one raw spelling to preserve.
+            if len(normalized_tokens) != 1:
+                continue
+            raw_spelling = raw_token.strip(_TOKEN_PUNCTUATION)
+            if raw_spelling:
+                per_model[normalized_tokens[0]][raw_spelling] += 1
+        # Each engine contributes at most one spelling vote for this normalized
+        # word, even if that word occurs more than once in its transcript.
+        for normalized_token, forms in per_model.items():
+            preferred_form = forms.most_common(1)[0][0]
+            spelling_votes[normalized_token][preferred_form] += 1
+    return spelling_votes
+
+
+def _preferred_raw_spelling(token: str, spelling_votes: Dict[str, Counter]) -> str:
+    forms = spelling_votes.get(token)
+    return forms.most_common(1)[0][0] if forms else token
 
 
 def _edit_distance(a: Sequence[str], b: Sequence[str]) -> int:
@@ -166,7 +206,11 @@ def _make_vote_column(
     top_count = max(counts.values())
     top_choices = [choice for choice, count in counts.items() if count == top_count]
     unique_winner = len(top_choices) == 1
-    resolved = unique_winner and top_count >= MIN_VOTES_PER_WORD
+    # A strict majority of the successful segment-level model outputs is
+    # required. Failed/skipped models are absent from ``eligible``; a model
+    # that ran but omitted this aligned word casts a None vote.
+    majority_threshold = len(eligible) // 2 + 1
+    resolved = unique_winner and top_count >= majority_threshold
     if unique_winner:
         selected = top_choices[0]
     else:
@@ -229,10 +273,12 @@ def vote_record(record: Dict[str, Any]) -> Dict[str, Any]:
         ),
     )
     slots = _vote_columns(outputs, model_order, pivot_model)
-    # Only words with at least three matching votes enter the proposed final
-    # transcript. Unresolved word slots remain visible in the review evidence.
+    raw_spelling_votes = _raw_spelling_votes(record, model_order)
+    # Vote on normalized words, but retain the most common raw model spelling
+    # in the proposed transcript. Normalized comparison text should not rewrite
+    # valid orthography such as فضائي into its hamza-folded form فضايي.
     vote_text = " ".join(
-        str(slot["consensus_token"])
+        _preferred_raw_spelling(str(slot["consensus_token"]), raw_spelling_votes)
         for slot in slots
         if slot["consensus_token"] is not None
     )
@@ -304,7 +350,7 @@ def evaluate_video(video_id: str, metadata_dir: Path = METADATA_DIR) -> Dict[str
         },
         "model_coverage": dict(sorted(model_coverage.items())),
         "unresolved_word_slots": total_unresolved,
-        "minimum_votes_per_word": MIN_VOTES_PER_WORD,
+        "word_vote_rule": "strict_majority_of_successful_model_outputs",
         "minimum_model_outputs_for_automatic_acceptance": MIN_MODELS_FOR_ACCEPTANCE,
     }
     _save_json(transcripts_path, records)
