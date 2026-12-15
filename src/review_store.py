@@ -1031,6 +1031,7 @@ def save_speaker_turns(
             "overlaps_other_speaker": bool(source.get("overlaps_other_speaker", False)),
             "transcription_engine": clean_text(source.get("transcription_engine")) or "",
             "transcription_language": clean_text(source.get("transcription_language")) or "",
+            "transcription_error": clean_text(source.get("transcription_error")) or "",
         })
 
     path = csv_path(video_id, metadata_dir)
@@ -1059,6 +1060,27 @@ def save_speaker_turns(
         _write_csv(path, rows)
         return
     raise KeyError(f"Segment {segment_id} was not found in {path.name}")
+
+
+def save_generated_speaker_turns(
+    video_id: str,
+    turns_by_segment: Dict[str, Sequence[Dict[str, Any]]],
+    metadata_dir: Path = METADATA_DIR,
+) -> None:
+    """Refresh machine-generated speaker turns without marking them human-reviewed."""
+    path = csv_path(video_id, metadata_dir)
+    rows = _read_csv(path)
+    found = set()
+    for row in rows:
+        segment_id = row.get("segment_id")
+        if segment_id not in turns_by_segment:
+            continue
+        row["speaker_turns_json"] = json.dumps(
+            list(turns_by_segment[segment_id]), ensure_ascii=False
+        )
+        found.add(segment_id)
+    if found:
+        _write_csv(path, rows)
 
 
 def _manual_id(video_id: str, rows: Sequence[Dict[str, str]]) -> str:

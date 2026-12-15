@@ -1,0 +1,910 @@
+% Compile this standalone file with XeLaTeX: xelatex main.tex (run twice for references).
+% All chapters, appendices, and bibliography are embedded below.
+
+\documentclass[11pt,a4paper,oneside,openany]{book}
+\usepackage[margin=25mm,headheight=15pt]{geometry}
+\usepackage{fontspec}
+\usepackage{microtype}
+\usepackage{booktabs,longtable,array,tabularx,multirow}
+\usepackage{xcolor,listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{graphicx}
+\usepackage{caption,subcaption}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=teal!55!black,citecolor=teal!55!black,urlcolor=blue!60!black,pdftitle={Arabic Speech Corpus Studio: Technical Documentation}}
+\usepackage{polyglossia}
+\setmainlanguage{english}
+\setotherlanguage{arabic}
+\setmainfont{Times New Roman}
+\newfontfamily\arabicfont[Script=Arabic,Scale=1.05]{Arial}
+\definecolor{codebg}{RGB}{247,248,250}
+\definecolor{codeblue}{RGB}{35,82,124}
+\lstdefinestyle{projectcode}{basicstyle=\ttfamily\small,breaklines=true,backgroundcolor=\color{codebg},frame=single,rulecolor=\color{black!15},keywordstyle=\color{codeblue}\bfseries,commentstyle=\color{black!55}\itshape,showstringspaces=false,columns=fullflexible}
+\lstset{style=projectcode}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{Arabic Speech Corpus Studio}\fancyhead[R]{Technical documentation}\fancyfoot[C]{\thepage}\renewcommand{\headrulewidth}{0.4pt}
+\setlength{\parskip}{0.45em}\setlength{\parindent}{0pt}
+\setcounter{tocdepth}{2}\setcounter{secnumdepth}{3}
+\newcommand{\status}[1]{\textsf{#1}}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\begin{document}
+\begin{titlepage}
+\centering\vspace*{25mm}
+{\Huge\bfseries Arabic Speech Corpus Studio\par}
+\vspace{7mm}{\Large Technical and Conceptual Documentation\par}
+\vspace{18mm}{\large Repository-grounded engineering manual\par}
+\vfill
+\begin{tabular}{rl}
+Repository: & \code{speech-to-text-corpus}\\
+Documentation revision: & 1.1\\
+Inspection date: & 15 December 2026\\
+Scope: & implementation and artifacts present at inspection time
+\end{tabular}
+\vfill
+{\small This manual separates assignment expectations from implemented behavior and observed repository data. It does not claim that unavailable experiments were performed.\par}
+\end{titlepage}
+\frontmatter\tableofcontents\listoffigures\listoftables
+\chapter*{How to read this manual}\addcontentsline{toc}{chapter}{How to read this manual}
+The source of truth for implementation statements is the repository code and saved artifacts. The assignment PDF was not found in the repository or workspace during inspection; requirement descriptions therefore follow the assignment text supplied in the conversation. Model facts are cited to model papers or official documentation. Evaluation distinguishes three exported video-level scores with unrecorded reference provenance from a smaller, explicitly human-reviewed segment subset. Existing artifacts include historical outputs from optional systems; they do not imply that all optional routes are part of the default pipeline.
+\mainmatter
+\part{Project introduction and foundations}
+
+% ---- Inlined from chapters\01_introduction.tex ----
+\chapter{Introduction and project overview}\label{ch:intro}
+\section{Motivation and purpose}
+Speech recordings are abundant, but recordings alone are not a useful supervised speech-recognition corpus. A reusable corpus needs audio with reliable boundaries, descriptive metadata, transcripts, and a record of how each label was produced. Arabic adds orthographic variation, non-standardized dialect spelling, and frequent mismatch between Modern Standard Arabic (MSA) training data and spoken regional varieties. The project, called Arabic Speech Corpus Studio in its dashboard, combines media ingestion, audio preparation, broad acoustic-region tagging, speech clipping, quality estimates, several ASR options, transcript comparison, and a Streamlit review workflow.
+
+The repository supports more than the original URL-only idea: \code{src/pipeline.py} accepts either an online URL or a local file. A speech corpus is a collection of speech recordings organized for analysis; a labelled corpus adds annotations such as segment boundaries, speech labels, speaker turns, or text. This implementation's core labelled unit is a clip with timing, source-region label, model hypotheses, optional SNR values, and eventual human review fields. It should not be described as a fully validated linguistic gold corpus until human references and quality-control procedures are completed.
+
+\section{Objectives, scope, and outputs}
+The implemented system receives one URL or supported local audio/video file and produces a standardized WAV, recording-level provenance JSON, visualization assets, region JSON, segment WAV clips, segment and transcript JSON, optional SNR JSON, automatic triage/voting summaries, and per-video review CSV. The reviewer may save final transcript and categorical annotations. The design is modular Python rather than a normalized relational database. The project's durable state is a set of files.
+
+The objectives visible in code are to preserve source provenance, standardize audio at 16 kHz mono PCM-16, distinguish speech-like from non-speech regions, create manageable audio clips, obtain multiple transcripts, expose uncertainty for review, and retain a human decision trail. The expected deliverable in operational terms is a directory of audio clips and metadata from which a reviewed speech corpus can be exported or further analyzed. Corpus usability depends on review: consensus and automatic labels are proposals, not proof of truth.
+
+\section{Requirements and deliverables}
+The conversation-supplied assignment calls for three videos of at least one hour, a spectrogram-centered interface, confidence-bearing four-way classification, 5--15 second pause-aware segments, two SNR methods, two ASR systems, normalized transcript comparison, review states, and CSV output. Actual implementation status is traced requirement by requirement in Appendix~\ref{app:trace}. The checked-out artifact set contains five videos of 76, 135, 347, 364, and 429 seconds (about 1.27, 2.25, 5.78, 6.07, and 7.15 minutes; 1,351 seconds or 22 minutes 31 seconds total). These do not satisfy the assignment requirement for three videos of at least one hour each.
+
+\section{End-to-end workflow}
+The master pipeline resolves the source, ingests and validates media, plots a preview and full recording energy envelope, classifies regions, requests Whisper word timestamps for regions, exports speech/mixed segments with the available word timings, optionally estimates SNR, and, when enabled, transcribes and normalizes clips before evaluation and word-level voting. The review dashboard can display a read-only Whisper word-timing guide synchronized with playback. The default \code{run_pipeline} argument \code{run_transcription=False} means ASR is not automatic for every direct call. The standard paired engines are faster-whisper Whisper large-v3-turbo and local Cohere Transcribe Arabic 07-2026. Gemma, Gemini, and Jais are optional ASR routes. Speaker diarization and Gemma transcript tools are separate, on-demand dashboard pages; speaker identification remains a separate CLI utility.
+
+\begin{figure}[ht]
+\centering\begin{tikzpicture}[node distance=7mm, every node/.style={draw,rounded corners,align=center,font=\small,minimum width=30mm,minimum height=8mm}, arr/.style={-{Latex},thick}]
+\node (in) {URL or local media};\node (ing) [right=of in] {Acquire + metadata};\node (wav) [right=of ing] {16 kHz mono PCM-16 WAV};\node (tag) [below=of wav] {VAD/energy regions};\node (seg) [left=of tag] {Pause / word-gap clips};\node (asr) [left=of seg] {ASR + normalization};\node (review) [below=of asr] {Human review CSV};\draw[arr] (in)--(ing);\draw[arr] (ing)--(wav);\draw[arr] (wav)--(tag);\draw[arr] (tag)--(seg);\draw[arr] (seg)--(asr);\draw[arr] (asr)--(review);
+\end{tikzpicture}
+\caption{Conceptual pipeline as orchestrated in \code{src/pipeline.py}. Optional branches and intermediate visualizations are expanded in Chapter~\ref{ch:architecture}.}\label{fig:overview}
+\end{figure}
+
+\section{What this project is not}
+The classifier is not a trained four-class audio-event model; “music” is a residual heuristic label. The segmentation heuristic cannot guarantee word integrity. Current saved human CSVs do not contain reference transcriptions suitable for estimating model accuracy. Requirements that are aspirational or missing are described as such throughout.
+
+% ---- End chapters\01_introduction.tex ----
+
+% ---- Inlined from chapters\02_foundations.tex ----
+\chapter{Theoretical and technical foundations}\label{ch:foundations}
+\section{Digital audio representation}
+Sound pressure varies continuously in time. A digital recording samples that waveform at discrete times. For sampling frequency $f_s$ samples per second, sample $x[n]$ represents the signal near time $n/f_s$. The Nyquist criterion requires $f_s>2f_{\max}$ to represent frequencies up to $f_{\max}$ after appropriate anti-alias filtering. At 16 kHz, the ideal representable band is below 8 kHz; this rate is common in speech systems and is enforced by extraction and model paths.
+
+Quantization maps each sample amplitude to a finite set of values. Signed 16-bit PCM has $2^{16}$ quantization codes; ideal quantization noise for a full-scale sinusoid is approximately 96 dB below signal, though actual recordings and conversion chains have other noise. Channels are parallel waveforms. Mono has one channel; stereo has two. The extractor downmixes using FFmpeg's \code{-ac 1}, while some Python loaders defensively average channels. The amplitude $x[n]$ encodes instantaneous waveform pressure relative to a recording scale; it is not a direct loudness perception measure.
+
+\section{Time, frequency, and spectrograms}
+The time-domain signal is the sample sequence. Fourier analysis decomposes a finite signal into complex sinusoidal components. For speech, which changes over time, a short-time Fourier transform (STFT) applies a window $w[n]$ to overlapping frames \cite{allen1977stft}:
+\begin{equation}\label{eq:stft}X(m,k)=\sum_{n=0}^{N-1}x[n+mH]w[n]e^{-j2\pi kn/N},\end{equation}
+where $m$ is frame index, $k$ is frequency-bin index, $N$ is transform length, and $H$ is hop size. A spectrogram visualizes magnitude or power $|X(m,k)|^2$ over time and frequency; log scaling reveals quiet details. The dashboard's plots use \code{scipy.signal.spectrogram} in \code{app_pipeline_dashboard.py}; \code{src.visualizer} creates static waveform/spectrogram and envelope images. A spectrogram is a review aid, not itself a speech classifier.
+
+\section{Audio classification and voice activity detection}
+Classification assigns labels to observations. A four-class learned model would estimate probabilities over speech, music, silence, and mixed classes. This repository instead computes frame RMS and Silero VAD speech scores, then applies thresholds. Voice activity detection (VAD) estimates whether speech is present, often as a probability per short audio window. It does not identify music as a semantic class. Here energy below $-31$ dBFS plus low VAD yields silence; energetic audio with VAD below 0.3 is called music; VAD in $[0.3,0.5)$ becomes mixed; VAD at least 0.5 becomes speech. These labels and confidence values are heuristic, and the confidence is not calibrated probability.
+
+\section{Segmentation}
+Segmentation partitions a long recording into clips with useful duration and boundaries. A time boundary $t$ maps to sample index $n=\lfloor t f_s\rfloor$. VAD-derived speech spans and energy dips provide acoustic cues; a forced or ASR alignment can provide word timing. The project's segmenter searches energy-defined pauses and gaps between Whisper word timestamps, preferring feasible durations. It can keep an overlong remainder intact and flag it when strict word boundaries are enabled.
+
+\section{Signal-to-noise ratio}
+Signal-to-noise ratio compares useful speech power to noise power. In decibels,
+\begin{equation}\label{eq:snr}\mathrm{SNR}_{\mathrm{dB}}=10\log_{10}\left(\frac{P_s}{P_n}\right),\end{equation}
+where $P_s$ and $P_n$ are signal and noise mean-square power. If amplitudes rather than powers are compared, the equivalent factor is 20. The pipeline estimates SNR through WADA's amplitude distribution statistic and through frame-energy speech/noise estimates; neither is a direct perceptual quality score.
+
+\section{Automatic speech recognition and error rates}
+ASR maps audio to a token sequence. Modern systems encode acoustic features and autoregressively decode tokens using learned acoustic and linguistic regularities. Errors include substitution $S$, deletion $D$, and insertion $I$. Given reference word count $N$, word error rate is
+\begin{equation}\label{eq:wer}\mathrm{WER}=\frac{S+D+I}{N}.\end{equation}
+Character error rate (CER) uses character edit counts divided by reference characters. WER depends on tokenization and normalization. This project's \code{evaluator} reports classic WER/CER with engine A as reference only for diagnostics; without human reference it is not model accuracy.
+
+\section{Arabic normalization and annotation}
+Arabic orthography permits variation in hamza carriers, alef maqsura, ta marbuta, diacritics, tatweel, spacing, and digit conventions. Normalization applies deterministic rules to reduce differences irrelevant to a chosen comparison task. It also destroys distinctions, so raw hypotheses are retained. In this project NFKC, invisible mark/tatweel/diacritic removal, digit mapping, letter folding, punctuation removal, number expansion, and waw spacing canonicalization are applied before comparison; the exact rules are in Chapter~\ref{ch:normalization}.
+
+Human-in-the-loop annotation puts a person in the decision loop after automatic processing. The annotator listens, compares hypotheses, edits text, and records a decision and identity. This is crucial because agreement between correlated models can be wrong and automatic boundaries can split speech. In this implementation review can correct label, quality, timing and transcript values in the CSV, but there is no visual drag-handle waveform editor in the standalone \code{review_app.py}.
+
+% ---- End chapters\02_foundations.tex ----
+
+\part{System architecture and design}
+
+% ---- Inlined from chapters\03_architecture.tex ----
+\chapter{Overall system architecture}\label{ch:architecture}
+\section{Modules and responsibilities}
+\code{src/pipeline.py} is the orchestrator. \code{ingest.py} and \code{local_ingest.py} resolve external and local media inputs; \code{audio_extractor.py} standardizes WAV. \code{visualizer.py} provides static inspection plots. \code{classifier.py} computes energy and Silero VAD probabilities and groups frame labels. \code{transcriber.py} contains ASR loaders, per-clip inference and persistence; it is also called before segmenting to obtain Whisper word timestamps. \code{segmenter.py} exports clips, boundary metadata, and the timed Whisper words that overlap each clip. \code{snr_estimator.py} estimates clip quality. \code{normalizer.py}, \code{evaluator.py}, and \code{voter.py} compute normalized views, pairwise diagnostic metrics/quality flags, and a multi-model word vote. \code{review_store.py} assembles and persists CSV annotations. \code{review_app.py} and \code{app_pipeline_dashboard.py} are Streamlit interfaces; the integrated dashboard has separate review, speaker-diarization, and Gemma-tools pages. \code{diarizer.py} and its isolated worker implement on-demand pyannote diarization. \code{speaker_id.py} is a separate command-line speaker-identification utility, not the diarization page.
+
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=6mm and 8mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=34mm,minimum height=8mm},arr/.style={-{Latex},thick}]
+\node (ui) {Dashboard / CLI};\node (pipe) [below=of ui] {pipeline.run\_pipeline};\node (ing) [below left=of pipe] {ingest / local\_ingest};\node (ex) [right=of ing] {audio\_extractor};\node (cl) [right=of ex] {visualizer + classifier};\node (tr) [below=of cl] {transcriber: Whisper word timing};\node (sg) [left=of tr] {segmenter + SNR};\node (eval) [left=of sg] {normalizer + evaluator + voter};\node (store) [below=of eval] {review\_store / CSV};\node (review) [right=of store] {Streamlit review};\draw[arr] (ui)--(pipe);\draw[arr] (pipe)--(ing);\draw[arr] (ing)--(ex);\draw[arr] (ex)--(cl);\draw[arr] (cl)--(tr);\draw[arr] (tr)--(sg);\draw[arr] (sg)--(eval);\draw[arr] (eval)--(store);\draw[arr] (store)--(review);\draw[arr] (review) to[bend left=18] (store);
+\end{tikzpicture}\caption{Module interaction reconstructed from imports and calls. Solid arrows denote data/control paths; review writes back through the CSV store.}\label{fig:modules}\end{figure}
+
+\section{Pipeline sequence and artifacts}
+\begin{enumerate}[leftmargin=*]
+\item Source is classified as URL or existing local path by \code{resolve_source}.
+\item Ingestion writes raw media and \code{metadata/<id>.json}; FFmpeg writes \code{data/processed/<stem>.wav}.
+\item Plots are written under \code{outputs/plots/}; region classification writes \code{<id>_regions.json} in processed data.
+\item Whisper is loaded for word timestamps over regions; an exception is caught and segmentation continues without those timestamps.
+\item \code{export_segments} writes \code{data/segments/<id>_seg_XXXXXX.wav} and \code{metadata/<id>_segments.json}; when available, segment records include the Whisper word text and absolute start/end times used to create the guide in review.
+\item Old SNR/transcript/review outputs are renamed with a stale timestamp before optional recomputation.
+\item SNR writes \code{metadata/<id>_snr.json}. With \code{run_transcription=True}, transcript metadata is initialized, A/B ASR runs, optional engines may run, normalization is applied, evaluator produces quality flags and voter produces voting summary.
+\item Review data is materialized in per-video CSV and edits persist there.
+\item Separately, a reviewer can run full-recording diarization from the dashboard's \emph{Speaker diarization} page. It maps timestamped speaker turns to the existing clips and transcribes those turns with a separately selected ASR engine. This action is not part of a normal pipeline run.
+\end{enumerate}
+
+\section{Failure behavior and intervention points}
+Input validation and FFmpeg failures raise exceptions; partial \code{.part.wav} files are removed. Cookie database failures in yt-dlp retry without cookies. Duration mismatch beyond a tolerance aborts ingestion. Word-time model failures degrade to pause-only segmentation. Optional Gemini failures are caught so completed local transcripts can proceed. Diarization failure is treated as optional. Human review is needed for boundary flags, ASR disagreements, quality flags, and any corpus item designated for final acceptance.
+
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\small,text width=48mm,minimum height=8mm},arr/.style={-{Latex},thick}]
+\node (a) {URL or local audio/video};\node (b) [below=of a] {Ingest and media metadata};\node (c) [below=of b] {Validated standardized WAV};\node (d) [below=of c] {Visualization + frame labels + regions};\node (e) [below=of d] {Whisper alignment + pause-aware segment export};\node (f) [below=of e] {SNR and ASR (configurable)};\node (g) [below=of f] {Normalization, diagnostics, voting};\node (h) [below=of g] {Human review CSV / curated corpus};\foreach \x/\y in {a/b,b/c,c/d,d/e,e/f,f/g,g/h}{\draw[arr](\x)--(\y);}
+\end{tikzpicture}\caption{End-to-end control flow. SNR and transcription are optional pipeline stages; ASR defaults off in the direct API.}\label{fig:pipeline}\end{figure}
+
+\section{Human annotation path}
+The review interface loads a CSV row and enriches it from segment, transcript, and SNR JSON. It plays audio, presents both primary hypotheses and available diagnostics, offers editable label/quality/final text, then saves accepted, corrected, rejected, or reopened state. It does not offer boundary waveform dragging, split/merge controls in the visible standalone review page; structural split/merge utilities exist in \code{review_store.py} and the larger dashboard has additional features.
+
+% ---- End chapters\03_architecture.tex ----
+
+% ---- Inlined from chapters\04_technologies.tex ----
+\chapter{Technologies, libraries, and models}\label{ch:technologies}
+\begin{longtable}{p{29mm}p{44mm}p{72mm}}
+\toprule Technology & Role in repository & Integration and limitation\\\midrule\endhead
+Python 3.13 (README) & orchestration and algorithms & Modules under \code{src/}; exact interpreter pin is not in requirements.\\
+FFmpeg / ffprobe & decode, resample, downmix, encode & \code{audio_extractor.py} invokes FFmpeg; required separately from pip.\\
+yt-dlp & online metadata and audio download & \code{ingest.py}; browser cookies are configurable, retries/resume enabled.\\
+NumPy / SciPy & frame and signal calculations & RMS, FFT diagnostics, spectrogram plotting, statistics.\\
+SoundFile / libsndfile & WAV IO and header validation & Enforces 16 kHz, mono, PCM-16 at ingestion.\\
+Silero VAD & speech probability per 512-sample window & Lightweight neural speech detector; the project derives four heuristic labels from its probabilities plus energy \cite{silero_vad}.\\
+faster-whisper / CTranslate2 & Whisper inference & Model \code{large-v3-turbo}, CUDA FP16, beam size 5; backend affects runtime/precision, not model family.\\
+Transformers / PyTorch & Cohere ASR inference & \code{CohereLabs/cohere-transcribe-arabic-07-2026}, FP16 CUDA or FP32 CPU, generation limit 256 tokens.\\
+jiwer & classic WER/CER helper & Optional import; evaluator has a Levenshtein fallback. Pairwise triage is custom, symmetric logic.\\
+pandas / Streamlit & dashboards and data views & Streamlit drives pipeline/review; pandas is used in dashboard exports/views.\\
+Matplotlib & plots & Waveform and spectrogram views are generated as diagnostics.\\
+Gemma 4 / llama.cpp & optional local transcription and MSA/summary & Gemma audio route uses an executable; Arabic assistant uses local Ollama separately.\\
+Gemini API / requests & optional cloud ASR & Requires \code{google-genai} and API key; only runs when selected.\\
+Jais-ASR / patched llama.cpp & optional local ASR & App posts audio to a local server at port 8080; requires separate model/server setup.\\
+pyannote.audio & on-demand speaker diarization & The dashboard's separate page runs \code{pyannote/speaker-diarization-community-1} through an isolated worker; it returns anonymous speaker labels and turn intervals.\\
+SpeechBrain & optional cross-recording speaker identification & \code{src/speaker_id.py} uses ECAPA-TDNN embeddings and an enrollment registry; this CLI utility is separate from the dashboard diarization workflow.\\
+\bottomrule\end{longtable}
+
+The primary two-engine workflow compares OpenAI Whisper through \code{faster-whisper} with the Cohere Arabic ASR checkpoint. Whisper is a multilingual encoder-decoder Transformer trained on large weakly supervised internet audio; this repository selects \code{large-v3-turbo}. \code{faster-whisper} is a CTranslate2 implementation intended to run Whisper efficiently. Cohere's selected checkpoint is an Arabic-focused 2-billion-parameter encoder-decoder ASR model; its card describes Arabic and English/code-switching support. The repository loads it locally through Transformers, rather than calling Cohere's hosted transcription API. General architecture claims should be distinguished from project-specific configuration and measured outcomes.
+
+Dependencies are listed across \code{requirements.txt}, \code{requirements-cloud-asr.txt}, and \code{requirements-diarization.txt}; the latter two are optional. The README additionally documents Deno for yt-dlp's JavaScript challenge handling and Ollama for review-only Arabic MSA mapping/summary. Dependency version ranges are incomplete for many packages, so exact reproducibility requires recording an environment lock in future work.
+
+% ---- End chapters\04_technologies.tex ----
+
+\part{Detailed technical implementation}
+
+% ---- Inlined from chapters\05_acquisition.tex ----
+\chapter{Video acquisition and audio preprocessing}\label{ch:acquisition}
+\section{Source resolution and provenance}
+\code{pipeline.resolve_source} trims input and recognizes schemes, \code{www.}, and common YouTube host prefixes; otherwise it requires an existing file. Online flow in \code{ingest_video} first calls yt-dlp metadata extraction without downloading, sanitizes title, extracts the platform ID, reuses a matching raw media file if present, or downloads the best audio stream \cite{yt_dlp}. The downloader uses resumable transfer and retries, suppresses playlist behavior, and uses browser cookies from \code{YTDLP_COOKIES_FROM_BROWSER} (default \code{chrome} in code). If reading that cookie database fails, metadata lookup/download retries without cookies.
+
+Local flow in \code{ingest_local_file} accepts a fixed set of common audio/video extensions, rejects files smaller than 1000 bytes, calculates SHA-256 in 1 MiB blocks and makes a stable \code{local_<12 hex>} identifier. It copies the source under \code{data/raw/} unless already there, leaving the original untouched, then writes the same general metadata plus source type, filename, and full digest. This is a distinct supported route from assignment-required video download.
+
+\section{FFmpeg conversion and validation}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=27mm,minimum height=9mm},arr/.style={-{Latex},thick}]
+\node (src) {URL or local file};\node (meta) [right=of src] {yt-dlp metadata or SHA-256 ID};\node (raw) [right=of meta] {Raw media reuse, copy or download};\node (ff) [right=of raw] {FFmpeg resample, mono, PCM-16};\node (val) [below=of ff] {SoundFile validation};\node (out) [left=of val] {Processed WAV and metadata JSON};\draw[arr] (src)--(meta);\draw[arr] (meta)--(raw);\draw[arr] (raw)--(ff);\draw[arr] (ff)--(val);\draw[arr] (val)--(out);
+\end{tikzpicture}\caption{Actual acquisition and audio-standardization paths. URL and local inputs differ at acquisition and converge on validated WAV output.}\label{fig:preprocessing}\end{figure}
+\code{extract_audio} checks FFmpeg availability and builds a subprocess command with \code{-vn}, \code{aresample=async=1:first_pts=0}, \code{-ac 1}, \code{-ar 16000}, and \code{-sample_fmt s16} \cite{ffmpeg}. The timestamp-aware resampler handles discontinuous or overlapping packet timestamps. Output first goes to \code{.part.wav}; a successful command atomically replaces the destination. On errors the temporary output is deleted. \code{validate_audio} uses SoundFile header metadata to reject wrong sample rate, channel count, subtype, or empty files. Online ingestion also compares processed duration to source metadata using tolerance $\max(5\,\mathrm{s},0.02D)$ and aborts if it differs more.
+
+The following excerpt from \code{src/audio_extractor.py} shows the exact FFmpeg arguments. Temporary-file handling and validation surround this command in the complete function.
+\begin{lstlisting}[language=Python,caption={Audio standardization command},label={lst:ffmpeg-conversion}]
+cmd = [
+    ffmpeg_exe,
+    "-nostdin",
+    "-y" if overwrite else "-n",
+    "-i", str(input_file),
+    "-vn",
+    "-af", "aresample=async=1:first_pts=0",
+    "-ac", str(channels),
+    "-ar", str(sample_rate),
+    "-sample_fmt", "s16",
+    str(temporary_file),
+]
+\end{lstlisting}
+
+At 16 kHz, timestamp-to-sample mapping is stable and matches expected model input. Mono reduces memory and eliminates channel-layout ambiguity; PCM-16 WAV gives broad library compatibility and predictable storage. Conversion does not improve recording quality, denoise audio, or guarantee that the source itself is good.
+
+\section{Storage and errors}
+Raw media is stored in \code{data/raw/}; standardized audio in \code{data/processed/}; provenance in \code{metadata/<id>.json}. Filenames include sanitized title plus ID for URL acquisition and a stable digest ID for local files. Errors from unsupported types, absent files, missing FFmpeg, failed decoding, or metadata mismatch are surfaced rather than silently accepted. Reuse of an existing processed WAV is guarded by duration comparison in online ingestion; local ingestion currently reuses a matching existing WAV based on ID, so stale-content validation is less strict there.
+
+% ---- End chapters\05_acquisition.tex ----
+
+% ---- Inlined from chapters\06_classification.tex ----
+\chapter{Audio classification}\label{ch:classification}
+\section{Why broad region labels are useful}
+Classification reduces the amount of long-form audio sent to segmentation and provides review context. The assignment names speech, music, silence, and mixed. In \code{classifier.py}, these classes are rule outputs from one VAD probability and one energy measure; the repository has no separate learned music classifier and no explicit music-training dataset.
+
+\section{Frame features and chunked VAD}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=26mm,minimum height=9mm},arr/.style={-{Latex},thick}]
+\node (wav) {16 kHz waveform};\node (chunk) [right=of wav] {30 s aligned chunks};\node (vad) [right=of chunk] {512-sample Silero windows};\node (map) [below=of vad] {Overlap-weighted mapping to 800-sample frames};\node (fuse) [left=of map] {RMS energy and VAD thresholds};\node (reg) [left=of fuse] {Short-region absorption and JSON};\draw[arr] (wav)--(chunk);\draw[arr] (chunk)--(vad);\draw[arr] (vad)--(map);\draw[arr] (map)--(fuse);\draw[arr] (fuse)--(reg);
+\end{tikzpicture}\caption{Classifier flow, including mapping between unequal VAD and analysis windows.}\label{fig:classifier-flow}\end{figure}
+Input is read as float32, mono, finite samples at 16 kHz. RMS energy uses non-overlapping 800-sample frames (50 ms):
+\begin{equation}R_i=\sqrt{\frac{1}{L}\sum_{n=0}^{L-1}x_i[n]^2},\qquad E_i=20\log_{10}(\max(R_i,10^{-10})).\end{equation}
+Silero VAD scores non-overlapping 512-sample windows (32 ms). \code{run_silero_vad_chunked} defaults to 30-second chunks, aligns chunk size to a multiple of 800 so classifier frames are never split, resets Silero state at each chunk, ignores incomplete 512-sample tails, and maps each local probability back onto global frames. For each 800-sample frame, it finds every 512-sample VAD window with positive overlap and computes $p_i=\sum_j o_{ij}p_j/\sum_j o_{ij}$, where $o_{ij}$ is the number of shared samples. The method handles the fact that 800 and 512 are not integer multiples. There is no chunk overlap; the final incomplete analysis frame is discarded.
+
+The mapping loop weights each Silero probability by the number of samples its window shares with an analysis frame. This excerpt is taken from \code{src/classifier.py}:
+\begin{lstlisting}[language=Python,caption={Overlap-weighted VAD probability mapping},label={lst:vad-mapping}]
+overlap = max(
+    0,
+    min(frame_end, micro_end) - max(frame_start, micro_start),
+)
+if overlap > 0:
+    weighted_probability += float(micro_probs[micro_index]) * overlap
+    covered_samples += overlap
+
+if covered_samples > 0:
+    frame_probs[frame_index] = weighted_probability / covered_samples
+\end{lstlisting}
+This is why the mapping cannot use a simple one-window-to-one-frame assignment: a 50 ms analysis frame can intersect multiple 32 ms VAD windows.
+
+\section{Label fusion and confidence}
+Thresholds are \code{SILENCE_THRESHOLD_DB=-31}, \code{VAD_SPEECH_THRESHOLD=0.5}, \code{VAD_UNCERTAIN_LOW=0.3}. If VAD score $p\geq0.5$, label speech and confidence $p$. If $0.3\leq p<0.5$, label mixed and assign a triangular heuristic confidence centered at 0.4. If $p<0.3$ and $E<-31$ dBFS, label silence with a blended energy/VAD score. Remaining frames are music with confidence based on $1-p$. Confidence is clipped to [0.05,1]. Spectral flatness is calculated as diagnostic and is not used in label decisions. Therefore “mixed” means uncertain VAD, not demonstrated speech/music overlap, and “music” can include sound effects or noise.
+
+This excerpt from \code{classify_frames} shows the ordered rule fusion. The order matters: a high VAD score is labelled speech before low energy is considered.
+\begin{lstlisting}[language=Python,caption={Frame-level label and confidence rules},label={lst:classifier-rules}]
+if vad_probability >= VAD_SPEECH_THRESHOLD:
+    label = "speech"
+    confidence = vad_probability
+elif vad_probability >= VAD_UNCERTAIN_LOW:
+    label = "mixed"
+    confidence = 0.5 - abs(vad_probability - 0.4) * 2
+elif low_energy:
+    label = "silence"
+    confidence = min(1.0, (1.0 - vad_probability) * 0.5
+                     + (abs(energy) / 80.0) * 0.5)
+else:
+    label = "music"
+    confidence = min(1.0, (1.0 - vad_probability) * 0.7)
+\end{lstlisting}
+The complete function clips confidence to the interval $[0.05,1]$ and emits one record per frame. These are heuristics around a VAD score, not probabilities calibrated against four-class ground truth.
+
+\section{Region formation}
+Consecutive equal frame labels are grouped; confidence is averaged over frames. Regions shorter than 1.5 seconds are absorbed into a neighbor: the first short region forward, later short regions backward. Adjacent same-label regions are compacted. This is temporal smoothing, not the separate ASR segmentation operation. Regions store start/end seconds, label, confidence and method \code{energy_vad_v2}. Human correction is available in review records but there is no independently measured classification accuracy in repository artifacts.
+
+% ---- End chapters\06_classification.tex ----
+
+% ---- Inlined from chapters\07_segmentation.tex ----
+\chapter{Speech segmentation}\label{ch:segmentation}
+\section{Objectives and constraints}
+The segmenter converts speech or mixed regions into clips usable for transcription. Current function defaults are a 5--15 second minimum/maximum, while preferred cut search favors the interior of that interval; outer region edges retain 0.15 s cushion. Direct pipeline parameters can be changed. A short region is retained whole rather than discarded. If strict word-boundary mode cannot find an acceptable cut, the remainder may exceed the maximum and is flagged for review. Duration bounds are therefore preferences with a safety escape, not hard invariants.
+
+\section{Acoustic pause detection}
+At 16 kHz, the cut frame has $320$ samples = 20 ms. Frame dBFS energies are computed from complete frames. Local speech level $L_s$ is the 75th percentile of energies over up to the next maximum segment duration, provided at least ten frames are available. A quiet-frame threshold is $L_s-15$ dB. Consecutive quiet frames are grouped; a run must last at least 0.15 s (eight frames after rounding) to be a pause candidate. The decision is relative to the current recording, unlike a fixed absolute threshold. Stops and brief closures are less likely to pass the duration rule, but no acoustic heuristic guarantees phonetic safety.
+
+\section{Chunked VAD versus cut-time energy}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=26mm,minimum height=9mm},arr/.style={-{Latex},thick}]
+\node (audio) {Complete 16 kHz audio};\node (chunks) [right=of audio] {30 s chunks aligned to 800 samples};\node (win) [right=of chunks] {Non-overlapping 512-sample windows};\node (score) [below=of win] {Silero probability per window};\node (weight) [left=of score] {Overlap-weighted average per 800-sample frame};\node (global) [left=of weight] {Global frame probability array};\draw[arr] (audio)--(chunks);\draw[arr] (chunks)--(win);\draw[arr] (win)--(score);\draw[arr] (score)--(weight);\draw[arr] (weight)--(global);
+\end{tikzpicture}\caption{Chunked VAD mapping. Chunks do not overlap; incomplete tails are ignored and model state resets at each chunk.}\label{fig:chunked-vad}\end{figure}
+Classifier VAD and segmentation energy serve different purposes. The classifier processes long audio in 30-second chunks and converts VAD probabilities to 50 ms label frames. The segmenter re-reads waveform energy at 20 ms resolution around candidate intervals. It does not consume chunked VAD frame scores for cut selection. Chunking therefore bounds model input and preserves classifier frame mapping; pause detection is a local energy operation.
+
+\section{Whisper word gaps}
+Before exporting segments, pipeline loads the Whisper model and asks for word timestamps over classified regions. These timings are alignment-like estimates returned by Whisper, not human verified boundaries. Candidate gaps between adjacent words are clipped to the region. If a waveform frame falls in a gap, the quietest 20 ms frame center is selected; otherwise the midpoint is used. Overlapping word intervals are rejected. Candidate cuts inside any timestamped word are rejected. Word-gap candidates are marked unverified and flagged for manual review because timestamps alone do not prove there is a pause.
+
+\section{Search windows, scoring, and fallback}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=29mm,minimum height=9mm},arr/.style={-{Latex},thick}]
+\node (span) {Current cut and feasible duration interval};\node (level) [right=of span] {Estimate local 75th-percentile speech level};\node (pauses) [right=of level] {Find quiet runs: at least 0.15 s and 15 dB below level};\node (align) [below=of pauses] {Add Whisper word gaps; reject cuts inside aligned words};\node (rank) [left=of align] {Score pause, depth, alignment and duration};\node (fallback) [left=of rank] {Choose best; else keep remainder flagged in strict mode};\draw[arr] (span)--(level);\draw[arr] (level)--(pauses);\draw[arr] (pauses)--(align);\draw[arr] (align)--(rank);\draw[arr] (rank)--(fallback);
+\end{tikzpicture}\caption{Cut-point decision sequence. Compatibility mode uses a smoothed low-energy fallback when strict mode is disabled.}\label{fig:cut-selection}\end{figure}
+For duration interval $[d_{\min},d_{\max}]$, primary window is the central 40\% (30\% trim at both ends), wider window trims 10\%, and full interval is searched last. The target is the primary-window midpoint. Searches reserve enough remaining region for at least the minimum duration. For an acoustic candidate, pause duration score is $\min(1,t_p/0.15)$ and depth score $\min(1,\Delta/15)$; their mean is pause score. The combined score is
+\begin{equation}\label{eq:cuts}\mathrm{score}=0.45Q_p+0.25Q_a+0.25Q_w+0.05Q_t,\end{equation}
+where $Q_p$ is pause quality, $Q_a$ is acoustic depth, $Q_w$ is adjacent-word alignment confidence, and $Q_t$ favors the target time. An acoustic pause is rejected if it splits a timestamped word. The best joint candidate wins.
+
+If no candidate exists and strict mode is true, the entire remainder is returned as a flagged segment, even if over maximum; this avoids a knowingly unsafe cut. In compatibility mode, \code{_fallback_cut_details} searches the primary window for minimum three-frame smoothed energy and flags the result. If fewer than three energies exist it uses approximately 10 s. This fallback identifies a quiet point but cannot verify a pause.
+
+The fallback code makes the distinction between a quiet point and a verified pause explicit:
+\begin{lstlisting}[language=Python,caption={Low-energy fallback remains flagged for review},label={lst:segment-fallback}]
+if energy.size < 3:
+    return {
+        "cut_sec": min(current_cut_sec + 10.0, region_end_sec),
+        "status": "flagged_manual_review",
+        "cut_energy_db": None,
+        "pause_sec": 0.0,
+        "pause_depth_db": None,
+    }
+
+smooth = np.convolve(energy, np.ones(3) / 3.0, mode="same")
+idx = int(np.argmin(smooth))
+\end{lstlisting}
+The full helper converts the selected index to a frame-center timestamp and returns the manual-review status. A low-energy minimum alone does not prove that speech was not cut mid-word.
+
+\section{Padding, clip extraction, and metadata}
+At region start/end, full 0.15 s padding is included subject to file bounds. Internal cuts with a measured pause receive at most $\min(0.15,0.4t_p)$ seconds padding on each adjacent clip, keeping the padding within the gap; unverified word-gap cuts have zero padding. The unpadded next start is the previous cut. Timestamps are rounded to milliseconds and converted to sample indices by integer truncation. Extracted clips are written as PCM-16 at source sample rate (expected to be 16 kHz), named \code{<video_id>_seg_000001.wav}. Existing files for that ID in the output directory are deleted before re-export, so rerunning segmentation replaces prior audio for that video; pipeline archives stale metadata outputs first.
+
+Each segment record includes IDs, path, start/end/duration, inherited region label/confidence, boundary method/status, requested bounds, strict-mode flag, cut energy, pause duration/depth, and any alignment confidence. The JSON manifest is \code{metadata/<id>_segments.json}.
+
+\section{Illustrative worked example}
+The following is illustrative, not a measured repository recording. Suppose 16 kHz speech occupies $[0,31]$ s, minimum/maximum are 5/15 s, and the first segment starts at 0. The 30\% trimmed primary offsets are $[8,12]$ s and the target is 10 s. If the local 75th-percentile energy is $-20$ dBFS, the pause threshold is $-35$ dBFS. A run of eight consecutive 20 ms frames spans 160 ms, qualifies, and its midpoint is considered; a 100 ms dip does not qualify. If the 160 ms pause midpoint occurs at 9.8 s, has depth 16 dB, and no Whisper word interval covers the midpoint, it can be scored with the candidate formula. Internal padding is at most $0.4(0.16)=0.064$ s, below the 0.15 s cap. The next search begins at the cut. If the remaining 21.2 s has no usable pause or word gap, strict mode returns the remaining audio intact and marks \code{flagged_manual_review}; its duration may exceed 15 s. Actual outputs are not supplied for this hypothetical walkthrough.
+
+\section{Known boundary caveats}
+The end-of-region shortcut labels a remainder that fits the maximum as auto-verified without requiring a pause. In some cases minimum duration can be affected by padding and remainder geometry. Word timestamps depend on Whisper and can be missing; the pipeline catches failures and falls back. Source comments and requirements describe 5--15 seconds, but existing manifests include historical 15--20 second settings, so records must be interpreted using their own \code{preferred_*} fields.
+
+% ---- End chapters\07_segmentation.tex ----
+
+% ---- Inlined from chapters\08_snr.tex ----
+\chapter{Signal-to-noise ratio estimation}\label{ch:snr}
+\section{Method A: WADA-SNR}
+Waveform Amplitude Distribution Analysis estimates SNR from the distribution of absolute sample amplitudes, without a separate noise-only interval \cite{kim2008wada}. The implementation peak-normalizes $x$, floors magnitudes, and computes
+\begin{equation}G=\ln(\mathrm{E}|z|)-\mathrm{E}[\ln|z|].\end{equation}
+The method adopts a model with symmetric Gamma speech amplitude (shape 0.4) plus Gaussian noise. A monotonic lookup table maps $G$ to SNR from $-20$ to $100$ dB using linear interpolation. The table is hard-coded but \code{build_wada_table} can regenerate it with Monte Carlo draws and fixed seed. Empty and digitally silent clips return null. This blind estimator assumes a signal distribution and may be fooled by music, reverberation, clipping or unusual noise.
+
+\section{Method B: active-speech frame-energy estimate}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=34mm,minimum height=9mm},arr/.style={-{Latex},thick}]
+\node (clip) {Segment WAV};\node (wada) [right=of clip] {WADA amplitude statistic and lookup};\node (energy) [below=of wada] {50 ms frame powers and active/noise split};\node (ref) [left=of energy] {Recording silence as room-tone reference; in-clip fallback};\node (write) [left=of ref] {Separate dB estimates and reference tag};\draw[arr] (clip)--(wada);\draw[arr] (clip)--(energy);\draw[arr] (energy)--(ref);\draw[arr] (ref)--(write);\draw[arr] (wada) to[bend left=20] (write);
+\end{tikzpicture}\caption{Independent SNR branches. Estimates are saved separately and are not averaged together.}\label{fig:snr-flow}\end{figure}
+The second method calculates mean-square power in non-overlapping 800-sample frames (50 ms). If no external noise power is supplied, it estimates noise as the mean of the quietest 10\% of frame powers. Frames exceeding noise by 3 dB are active. Signal power is estimated by subtracting the noise floor from mean active-frame power; SNR is $10\log_{10}((\bar P_{active}-P_n)/P_n)$. Clips shorter than four frames, with no active frames, or nonpositive signal estimate return null.
+
+Because exported speech clips contain little silence, the batch code prefers recording-level silence regions as room-tone noise reference. It selects silence regions at least 1 s, trims 0.1 s at edges, uses longest first and caps total read to 120 s. If unavailable, it falls back to the quietest frames within the segment. It records reference choice in \code{snr_noise_ref}.
+
+The active-frame estimator implements the stated noise floor, active-frame threshold, and power subtraction directly:
+\begin{lstlisting}[language=Python,caption={Active-frame SNR calculation},label={lst:snr-code}]
+if noise_power is None:
+    k = max(1, int(round(noise_fraction * powers.size)))
+    noise_power = float(np.mean(np.sort(powers)[:k]))
+noise_power = max(float(noise_power), POWER_FLOOR)
+
+active = powers > noise_power * 10.0 ** (speech_margin_db / 10.0)
+if not active.any():
+    return None
+signal_power = float(np.mean(powers[active])) - noise_power
+if signal_power <= 0.0:
+    return None
+return 10.0 * math.log10(signal_power / noise_power)
+\end{lstlisting}
+When the batch has suitable recording silence, its measured power is passed in as \code{noise_power}; otherwise the segment's quietest frame powers supply the estimate.
+
+\section{Interpretation and limitations}
+The methods fail differently: WADA depends on assumed amplitude distributions; active-frame SNR needs a valid noise floor and can treat quiet speech as noise. They are independent indicators rather than two estimates to average. Pipeline does not implement a universal clean/noisy decision. \code{review_store.ensure_csv} initializes quality from WADA at 20 dB (at or above = clean); evaluator also separately flags WADA below 10 dB as low-SNR quality concern. These thresholds serve different workflows. A reviewer may override quality. No calibrated relation between these thresholds and human intelligibility is established.
+
+% ---- End chapters\08_snr.tex ----
+
+% ---- Inlined from chapters\09_asr.tex ----
+\chapter{Automatic speech recognition}\label{ch:asr}
+\section{Recognition fundamentals}
+ASR consumes a sampled waveform, derives internal acoustic representations, and decodes a likely token sequence. Encoder-decoder Transformer systems attend from text-generation steps to encoded audio. The model's learned representations combine acoustic evidence and language regularities; a fluent hypothesis can still be acoustically wrong. Arabic challenges include dialect diversity, code-switching, morphology, clitic attachment, orthographic ambiguity, and lack of standardized colloquial spelling.
+
+\section{Engine A: Whisper large-v3-turbo via faster-whisper}
+Project configuration is \code{WHISPER_MODEL="large-v3-turbo"}, engine tag \code{faster-whisper-large-v3-turbo}, \code{device="cuda"}, \code{compute_type="float16"}, download root \code{.cache/whisper}, and beam size 5. Language defaults to automatic detection, with \code{ar} or \code{en} optionally forced. Transcription disables VAD filtering, previous-text conditioning, and word timestamps for ordinary clip inference. It concatenates returned text segments. Saved diagnostics include detected language/probability, duration-weighted average log probability, maximum no-speech probability, and maximum compression ratio. A separate call requests word timestamps before segmentation. Whisper's published family is multilingual and uses an encoder-decoder Transformer \cite{radford2022whisper}; exact parameter count of Turbo is not asserted here because repository config does not establish it and official naming can be version-specific.
+
+\code{faster-whisper} provides CTranslate2 execution and model conversion/quantization features \cite{faster_whisper}. In this project it enables CUDA FP16 inference. \code{run_engines} unloads Whisper before loading Cohere to limit GPU memory pressure. Windows setup registers Torch DLL directory opportunistically.
+
+\section{Engine B: Cohere Transcribe Arabic 07-2026}
+The local checkpoint is \code{CohereLabs/cohere-transcribe-arabic-07-2026}, loaded with \code{AutoProcessor} and \code{CohereAsrForConditionalGeneration}. The model card identifies a 2B parameter Arabic ASR checkpoint, supports Arabic and English and focuses on dialect and code-switching \cite{cohere_arabic_model}. Local loader uses FP16 and automatic device mapping when CUDA is available; CPU fallback uses FP32. Audio is loaded float32, downmixed if needed, and rejected unless 16 kHz mono. Processor receives \code{language}, inference runs under \code{torch.inference_mode}, and generation is capped at 256 new tokens. Decoded text is stored with status and token-limit quality flag. Its confidence field is explicitly null; no calibrated confidence score is returned by this integration.
+
+\section{Additional ASR routes}
+The code also defines optional Gemma 4 audio transcription through llama.cpp, Gemini API transcription, and Jais-ASR through a local HTTP-compatible server. They are enabled only by flags/configuration, and current saved transcripts contain historical outputs from C/D/F in some recordings. They are not the default two-engine pair. Existing legacy Azure-related fields may also be preserved. Each optional route has separate setup and privacy/resource assumptions.
+
+\section{Pair integration and error handling}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}[node distance=5mm,every node/.style={draw,rounded corners,align=center,font=\scriptsize,text width=28mm,minimum height=9mm},arr/.style={-{Latex},thick}]
+\node (clip) {Same standardized segment WAV};\node (whisper) [above right=of clip] {Whisper large-v3-turbo};\node (cohere) [below right=of clip] {Cohere Arabic 07-2026};\node (a) [right=of whisper] {Text, language and Whisper diagnostics};\node (b) [right=of cohere] {Text, language and generation flags};\node (norm) [right=18mm of $(a)!0.5!(b)$] {Normalization, evaluation and vote};\draw[arr] (clip)--(whisper);\draw[arr] (clip)--(cohere);\draw[arr] (whisper)--(a);\draw[arr] (cohere)--(b);\draw[arr] (a)--(norm);\draw[arr] (b)--(norm);
+\end{tikzpicture}\caption{Matched-input primary ASR comparison. Optional models enter through separate opt-in branches.}\label{fig:asr-flow}\end{figure}
+The pipeline initializes \code{<id>_transcripts.json} by copying new segment records; transcriber expects this file to exist. A/B engines run sequentially and update records, saving progress every ten clips. A run limit restricts newly transcribed clips without reducing exported segment count. Per-model engine IDs, text, language and diagnostics are stored. Optional cloud Gemini is run after local comparisons and exceptions are caught so local results continue into later stages. Model load or core transcription exceptions are not all swallowed; they can abort the operation. Inference time is not recorded as a per-segment metric in the core transcripts, so speed cannot be compared from current artifacts.
+
+The main Whisper call in \code{transcribe_whisper} passes each segment file through faster-whisper with these settings:
+\begin{lstlisting}[language=Python,caption={Whisper inference settings},label={lst:whisper-inference}]
+segments, info = model.transcribe(
+    str(wav_path),
+    language=None if language == "auto" else language,
+    beam_size=WHISPER_BEAM_SIZE,
+    vad_filter=False,
+    condition_on_previous_text=False,
+    word_timestamps=False,
+)
+\end{lstlisting}
+This ordinary clip-transcription call disables faster-whisper's VAD filtering and word timestamps. A separate path requests word timings for segmentation. The returned segments are then joined into the stored transcript and used to calculate diagnostics.
+
+% ---- End chapters\09_asr.tex ----
+
+% ---- Inlined from chapters\10_normalization.tex ----
+\chapter{Arabic text normalization}\label{ch:normalization}
+\section{Purpose and preservation of raw text}
+Normalization makes orthographic variants more comparable while retaining original output. \code{normalizer.py} is deterministic and versioned. It adds \code{<asr_field>_norm}, per-field flags and \code{norm_version}; it never overwrites raw \code{asr_*_text}. The stored artifacts may reflect older normalizer versions, so the current \code{NORM_VERSION} must not be retroactively attributed to all historical outputs.
+
+\section{Implemented transformations}
+The current function applies Unicode NFKC; removes invisible bidi/format controls, tatweel, and Arabic combining diacritics; maps Arabic-Indic and Persian digits to ASCII digits; folds letters: alef variants to ا, ى to ي, ة to ه, ؤ to و, ئ to ي, and Persian/Urdu lookalikes to Arabic forms; lowercases Latin; removes punctuation/symbols into spaces; collapses whitespace; and canonicalizes a standalone Arabic conjunction و by joining it to the following Arabic token.
+
+For Arabic-only text, integers from 0 through 999,999,999 become Arabic words. Leading-zero and ten-or-more-digit strings are rendered digit by digit. Decimal numbers are expanded with فاصل and are flagged \code{decimal_number}. Percent is rendered as في المائة. Common forms of eight and number-word spelling variants are canonicalized. English or Latin-containing text keeps numbers numeric (with decimal punctuation verbalized as \code{decimal} where appropriate); Latin text is flagged, and unresolved digit strings are flagged. These choices are a comparison convention, not a claim that the normalized string is linguistically canonical for every dialect.
+
+\begin{longtable}{p{38mm}p{52mm}p{54mm}}
+\toprule Transformation & Illustrative raw form & Normalized form\\
+\midrule\endhead
+Diacritics/tatweel & \textarabic{مُحَمَّد ـ} & \textarabic{محمد}\\
+Alef/letter folds & \textarabic{الأهداف} & \textarabic{الاهداف}\\
+ى/ة folds & \textarabic{فبقى} & \textarabic{فبقي}\\
+Digits & \textarabic{٧٠} & \textarabic{سبعين} (Arabic-only context)\\
+Punctuation & \textarabic{مرحبا، كيف؟} & \textarabic{مرحبا كيف}\\
+Waw spacing & \textarabic{و كتاب} & \textarabic{وكتاب}\\\bottomrule\end{longtable}
+
+The following shortened excerpt shows the order of core operations inside \code{src/normalizer.py}. Helper functions implement the language-specific number and letter rules described above:
+\begin{lstlisting}[language=Python,caption={Core normalization sequence},label={lst:normalization}]
+s = unicodedata.normalize("NFKC", text)
+s = _INVISIBLE.sub("", s).replace(_TATWEEL, "")
+s = _DIACRITICS.sub("", s)
+s = s.translate(_DIGIT_MAP)
+s = _map_chars(s).lower()
+...
+s = re.sub(r"[^\w\s]|_", " ", s)
+s = re.sub(r"\s+", " ", s).strip()
+s = canonicalize_arabic_waw_spacing(s) or ""
+\end{lstlisting}
+The ellipsis represents language-dependent number expansion and spelling canonicalization, not omitted cleanup that can be inferred from this excerpt. Raw ASR text is kept in its original fields; normalization results and flags are written separately.
+
+The hamza, ta marbuta, and alef maqsura folding can collapse meaningful distinctions, and number verbalization imposes a pronunciation convention. Consequently normalized text is appropriate for triage/consensus evidence, while raw output remains necessary for display and orthographic reconstruction. The supplied assignment mentions normalization generally; the implemented mapping above is based on code rather than presumed assignment details.
+
+% ---- End chapters\10_normalization.tex ----
+
+% ---- Inlined from chapters\11_evaluation.tex ----
+\chapter{Transcript comparison and evaluation}\label{ch:evaluation}
+\section{Pairwise disagreement versus accuracy}
+Two hypotheses can be compared to decide which clips merit human attention. Without an independent human transcript, pairwise WER is asymmetric only by an arbitrarily selected reference and does not estimate correctness. \code{compute_wer_cer} uses engine A as reference for informational WER/CER and calls jiwer when installed; custom Levenshtein edit-distance code is fallback. Pairwise triage separately normalizes both transcripts and compares symmetrically.
+
+\section{Edit distance and WER}
+For reference tokens $r_1,\ldots,r_N$ and hypothesis $h$, dynamic programming finds minimum edit cost with substitution, insertion, and deletion cost 1. WER is $(S+D+I)/N$; it can exceed 1 when insertions dominate. CER applies the same metric to characters. Example: reference “the cat sat” and hypothesis “the bat sat down” has one substitution and one insertion, hence WER $=2/3$. This is illustrative, not project output. The optional \code{jiwer} dependency supplies standard WER/CER operations when installed \cite{jiwer}.
+
+\section{Implemented triage policy}
+Current \code{TriageConfig} starts with symmetric normalized character edit ratio threshold 0.02 for agreement; near-word spellings of words at least five characters may be considered equivalent when normalized character edit distance ratio is at most 0.20. Allowed differing words are $\min(6,\max(1,\lceil0.15N\rceil))$. Exact/nearly exact transcripts can be accepted automatically; small disagreement is sent to review; large disagreement becomes difficult. Language mismatch or unavailable outputs can also affect triage. Whisper log probability, no-speech probability, compression ratio and WADA low SNR generate quality flags independently from transcript status. Thus low SNR need not itself change transcript triage class.
+
+At the simplest policy boundary, the implementation maps disagreement to a status as follows (other quality and availability checks occur in the surrounding triage function):
+\begin{lstlisting}[language=Python,caption={Agreement triage decision},label={lst:triage}]
+def agreement_label(diff_words, cer_sym, n_words, cfg):
+    if diff_words == 0 or cer_sym <= cfg.agree_cer:
+        return "accepted"
+    if diff_words <= allowed_words(n_words, cfg):
+        return "review_needed"
+    return "difficult"
+\end{lstlisting}
+This status is an agreement-based routing decision, not an accuracy verdict; accuracy requires comparison with human reference text.
+
+\section{Multi-engine voting}
+The active pipeline then invokes \code{voter.py}, an equal-weight aligned token voting procedure across available A--F output fields. It selects a pivot transcript minimizing aggregate normalized token edit distance, aligns outputs to create word slots, and requires strict majority among successful segment-level model outputs for each slot. Missing engine outputs are excluded; a model that ran but lacks a word can contribute a gap. Consensus words are mapped back to the most common raw spelling. If any slots remain unresolved, status is \code{needs_review}; fewer than two outputs is \code{insufficient_models}; otherwise resolved slots become \code{accepted}. Older records may use prior vote versions or thresholds, and the current CSV/result summaries should be read with their version tags.
+
+Acceptance by model agreement is not a correctness guarantee: models can share training data, language priors, decoding biases, or systematic dialect errors. Human verified reference transcripts are required for comparative WER/CER, human correction rate, or an accuracy claim. The review CSVs currently have a small explicit human-reviewed subset; Chapter~\ref{ch:asr-comparison} analyzes it separately. It is not a reference set systematically paired to every segment.
+
+% ---- End chapters\11_evaluation.tex ----
+
+\part{Human annotation and corpus construction}
+
+% ---- Inlined from chapters\12_annotation.tex ----
+\chapter{Human-in-the-loop annotation}\label{ch:annotation}
+\section{Interface and reviewer workflow}
+The integrated \code{app_pipeline_dashboard.py} provides the main review workflow. Reviewers select a recording, filter and order segments, view diagnostics and all available model hypotheses, and edit the final transcript. Arabic text is presented right-to-left. The transcript-issues route offers word-level multi-model consensus and inline resolution of disagreements; the audio-quality route has a separate status and review controls. When Whisper word times are saved, playback highlights the matching word slot directly in the equal-weight consensus proposal. This visual aid does not edit a transcript or vote, and the audio player remains in its review-page position. The legacy \code{review_app.py} remains a simpler standalone interface.
+
+Saving a non-empty transcript equal to the selected starting text marks accepted; a change marks corrected. Marking a clip difficult and reopening it are separate actions. Reviewer identity is required for saved decisions. The dashboard can also edit segment boundaries and provides structural split, merge, add, and delete operations. The interface is not a spectrogram-first labeling interface; it provides audio playback and model/quality context.
+
+\section{Persistence, audit, and optional checks}
+The per-video CSV is the authoritative annotation source for review columns. \code{update_review} captures before/after state in a JSON-encoded \code{change_log}, with UTC timestamps and reviewer names. Quality checks have a separate checked/pending state and reviewer/time. Optional ASR results and MSA mappings may be saved. The separate Gemma tools page lets a reviewer map one selected transcript to MSA or summarize one or more selected segment transcripts; these are independent actions, not steps in the default ASR pipeline.
+
+\subsection{Speaker diarization and turn transcription}
+The dashboard's \emph{Speaker diarization and turns} page is an optional, on-demand route, independent of normal ingestion and ASR. It runs the full processed recording through \code{pyannote/speaker-diarization-community-1}, with automatic or user-specified minimum/maximum speaker counts and automatic, CPU, or CUDA device selection. The result consists of timestamped, anonymous speaker labels such as \code{SPEAKER\_00}; diarization answers who spoke when within this recording and does not identify a person's real-world identity.
+
+The page clips diarized turns to the current segment boundaries, marks overlapping speakers, then runs a user-selected transcript engine on each non-trivial turn. Available engines are Whisper, Cohere, Gemma 4, Gemini, and Jais-ASR. The selected engine and language are recorded with the turn output; individual turn failures are retained as errors so other turns can still complete. Turn boundaries, speaker labels, overlap flags, text, and engine information are saved to segment/transcript metadata and the review CSV, and the page allows manual edits and CSV export. Gemma's current audio interface is limited to turns up to 30 seconds; longer turns are skipped with an error rather than silently chunked.
+
+The optional worker uses \code{DIARIZATION\_PYTHON} to run in a separate Python environment, allowing the main Streamlit environment to remain independent of pyannote dependencies. Hugging Face access requires accepting the model conditions and providing \code{HF\_TOKEN} (or \code{HUGGINGFACE\_TOKEN}). \code{src/speaker\_id.py} is a separate CLI path for cross-recording voiceprint enrollment and matching; it is not invoked by the dashboard's diarization action. Speaker identity matching should not be conflated with anonymous within-recording diarization.
+
+\subsection{Gemma transcript tools}
+The \emph{Gemma tools} page is separate from transcript review. MSA mapping operates on one chosen segment/transcript source, while summarization accepts one or more selected segments. The two functions have separate controls and may be run independently. Their outputs are stored as supplementary metadata/summary JSON and do not replace the raw model hypotheses or final reviewed transcript.
+
+Before changing a row, \code{update_review} rejects invalid states, requires a final transcript for accepted/corrected items, requires reviewer identity, and checks that an edited end time follows the start:
+\begin{lstlisting}[language=Python,caption={Review input validation before CSV update},label={lst:review-validation}]
+if status not in STATUSES:
+    raise ValueError(f"status must be one of {STATUSES}")
+if status in ("accepted", "corrected") and not clean_text(final_transcript):
+    raise ValueError("An accepted or corrected clip needs a final transcript.")
+reviewer = clean_text(changed_by)
+if not reviewer:
+    raise ValueError("Enter your name before saving a review change.")
+if start is not None and end is not None and float(end) <= float(start):
+    raise ValueError("Segment end must be later than segment start.")
+\end{lstlisting}
+This excerpt covers validation only; the full function updates the matching CSV record, writes the audit log, and preserves unrelated review rows.
+
+Automatic decisions are represented by \code{automatic_status}, \code{vote_status}, flags, and computed fields. Human outcomes use \code{review_status}, final transcript, reviewer identity and change log. These fields should not be conflated when reporting corpus acceptance.
+
+% ---- End chapters\12_annotation.tex ----
+
+% ---- Inlined from chapters\13_corpus.tex ----
+\chapter{Database and corpus organization}\label{ch:corpus}
+\section{File-based storage architecture}
+No SQL database schema was found. State is distributed across folders: \code{data/raw}, \code{data/processed}, \code{data/segments}, \code{metadata}, \code{outputs/plots}, and \code{results}. JSON preserves nested provenance/model outputs; a per-video review CSV exposes curated fields for humans and export. \code{review_store.ensure_csv} joins transcript, segment and SNR records by \code{segment_id}, preserves reviewer-authored fields across refreshes, and omits untouched clips without model output or human work until needed. Manual rows and structurally edited clips have dedicated store paths.
+
+\section{Core records}
+Recording JSON stores identifier, URL/source type, title, uploader/channel fields where available, reported language/license, notes, UTC ingestion time, raw and processed relative paths, file size, WAV sample rate, channels, subtype, format, duration and frame count. Segment JSON stores recording and segment IDs, audio path, start/end/duration, region class/confidence, boundary method/check, requested duration range, strict boundary setting, energy/pause evidence, optional alignment confidence, and (when available) Whisper word text with absolute start/end times for synchronized visual review. SNR JSON stores two dB values and noise reference/method version. Transcript JSON adds raw model outputs, engine labels, language/diagnostics, normalized views, triage and voting data, and optional speaker-turn fields.
+
+\section{CSV schema}
+\code{review_store.CSV_COLUMNS} contains 45 columns covering timing, labels and quality, six model transcript/language slots, optional-engine names, vote text/status/count and JSON evidence, quality/normalization flags, speaker turns/reviewer, Gemma MSA suggestion, final text, human reviewer, corpus and review statuses, quality-check fields, segment/audio identity, and audit data. JSON arrays are serialized in cells as UTF-8 text. CSV is not a relational normalized database; duplicated fields are intentional for review portability.
+
+\subsection{Field-by-field CSV reference}
+Table~\ref{tab:all-csv-fields} documents every column in the order defined by \code{CSV_COLUMNS}. Some columns are blank for older records or optional engines. A blank field is not equivalent to a negative result.
+\begin{longtable}{p{43mm}p{112mm}}
+\caption{Complete per-video review CSV schema}\label{tab:all-csv-fields}\\
+\toprule Column & Meaning\\\midrule\endfirsthead
+\toprule Column & Meaning\\\midrule\endhead
+\code{start} & Start time in seconds in the standardized recording; review edits may override it.\\
+\code{end} & End time in seconds in the standardized recording.\\
+\code{label} & Audio category, normally speech, music, or mixed in the review interface.\\
+\code{snr} & WADA-SNR estimate in dB copied from SNR JSON.\\
+\code{quality} & Editable clean/noisy/blank quality category.\\
+\code{model\_A\_transcript} & Raw text from primary Model A (Whisper).\\
+\code{model\_A\_language} & Language detected/requested for Model A.\\
+\code{model\_B\_transcript} & Raw text from primary Model B (Cohere).\\
+\code{model\_B\_language} & Language detected/requested for Model B.\\
+\code{model\_C\_transcript} & Raw transcript for optional or historical model C.\\
+\code{model\_C\_language} & Language metadata for model C.\\
+\code{model\_D\_transcript} & Raw transcript for optional or historical model D.\\
+\code{model\_D\_language} & Language metadata for model D.\\
+\code{model\_D\_engine} & Engine identifier for model D.\\
+\code{model\_E\_transcript} & Raw transcript for optional or historical model E.\\
+\code{model\_E\_language} & Language metadata for model E.\\
+\code{model\_E\_engine} & Engine identifier for model E.\\
+\code{model\_F\_transcript} & Raw transcript for optional or historical model F.\\
+\code{model\_F\_language} & Language metadata for model F.\\
+\code{model\_F\_engine} & Engine identifier for model F.\\
+\code{vote\_text} & Word-level consensus proposal reconstructed using selected raw spellings.\\
+\code{vote\_status} & Automatic vote state, such as accepted, needs review, or insufficient models.\\
+\code{vote\_model\_count} & Number of non-empty normalized model outputs used.\\
+\code{vote\_models\_json} & JSON array of model letters included in the vote.\\
+\code{vote\_word\_slots\_json} & JSON word-alignment slots, votes, alternatives, and resolved flags.\\
+\code{vote\_reasons\_json} & JSON reasons assigned by the voting stage.\\
+\code{quality\_flags\_json} & JSON audio/model quality warnings, including boundary or low-SNR flags.\\
+\code{normalization\_flags\_json} & JSON normalization warnings such as Latin text, remaining digits, or decimal conventions.\\
+\code{speaker\_turns\_json} & JSON speaker-turn intervals/text, when optional diarization exists.\\
+\code{speaker\_reviewed\_by} & Reviewer identity for speaker-turn verification, if recorded.\\
+\code{gemma\_msa\_text} & Optional Modern Standard Arabic rewrite suggestion.\\
+\code{gemma\_msa\_model} & Model identifier used for the MSA suggestion.\\
+\code{final\_transcript} & Final transcript selected or corrected by a human reviewer.\\
+\code{human\_reviewed\_by} & Reviewer attributed to an accepted or corrected transcript.\\
+\code{status} & Corpus-level disposition: accepted, human choice, difficult, or deleted.\\
+\code{review\_status} & Human workflow state: pending, accepted, corrected, or rejected.\\
+\code{quality\_check\_status} & Separate quality review state: pending, checked, or not required.\\
+\code{quality\_checked\_by} & Reviewer who recorded the audio-quality check.\\
+\code{quality\_checked\_at} & UTC timestamp of the quality check.\\
+\code{automatic\_status} & Automatic status snapshot retained separately from human outcome.\\
+\code{segment\_id} & Stable segment key joining CSV and JSON records.\\
+\code{audio\_file} & Project-relative path to the WAV clip.\\
+\code{changed\_by} & User attributed to the most recent persisted row change.\\
+\code{changed\_at} & UTC timestamp of the most recent row change.\\
+\code{change\_log} & JSON-encoded history of before/after values and operations.\\
+\bottomrule\end{longtable}
+
+\begin{table}[ht]\centering\small
+\begin{tabularx}{\textwidth}{p{39mm}X}\toprule Example field & Meaning\\\midrule
+\code{segment_id} & Stable key such as \code{GuYMWwxHX_4_seg_000001}.\\
+\code{start}, \code{end} & Clip bounds in seconds relative to standardized recording.\\
+\code{label}, \code{snr}, \code{quality} & Region class, WADA dB value, and clean/noisy/blank annotation.\\
+\code{model_A_transcript}, \code{model_B_transcript} & Whisper and Cohere raw hypotheses; optional model slots C--F are also present.\\
+\code{vote_text}, \code{vote_status} & Word-vote proposal and automatic accepted/review/difficult-type evidence.\\
+\code{final_transcript}, \code{review_status}, \code{status} & Human final text, workflow state, and corpus-level status.\\
+\code{changed_by}, \code{changed_at}, \code{change_log} & Attribution and serialized before/after history.\\\bottomrule\end{tabularx}\caption{Representative field semantics; values anonymized by using a repository video ID.}\label{tab:csvfields}\end{table}
+
+The existing CSV example for one segment has a 0.0--17.95 s boundary, \code{speech}, a WADA-derived 100 dB value and \code{clean}, hypotheses from A/B and optional C/D/F, and human final transcript fields. The very high WADA estimate is an algorithm output and should not be treated as verified physical acoustic SNR. This example includes content from a copyrighted narration and is deliberately not reproduced verbatim here.
+
+% ---- End chapters\13_corpus.tex ----
+
+\part{Experimental evaluation}
+
+% ---- Inlined from chapters\14_asr_comparison.tex ----
+\chapter{Comparative evaluation of the ASR models}\label{ch:asr-comparison}
+\section{Data sources and model identities}
+This chapter reports two distinct evidence sets. First, four files in \code{results/} (BmmAIJClfwg, GuYMWwxHX\_4, PTdNHvd4IRQ, and f0vTZYddpj8) each contain one video-level row with WER, CER, and substitution/deletion/insertion counts for five engines. The model mapping in \code{check.py} is A = Whisper, B = Cohere, C = Gemma, D = Gemini, and F = JAIS. The project's primary local pair is A/B; C/D/F are included for context because the exported files contain them.
+
+The project owner confirms that all four result files were scored using the normalization settings listed in \code{NORM_OPTIONS} in \code{check.py}: remove diacritics and tatweel; fold alef, ya, ta marbuta, and hamza variants; remove standalone hamza; normalize digits and percent forms; remove punctuation; lowercase Latin; and retain numbers (the \code{nonum} option is off). The GUI calls jiwer against the selected gold text, but the exports do not identify that reference file or embed its transcript. Thus the tables below reproduce the saved scores under the confirmed normalization policy, while independent verification of the reference source still requires the original gold file. The separate review-CSV analysis below uses its explicit reviewer identity and nonempty final transcript fields.
+
+\section{Reported video-level results}
+The percentages below reproduce all four CSV rows. Each row evaluates one concatenated transcript per video, not independent segment samples.
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrrrrr}\toprule Video ID & A Whisper & B Cohere & C Gemma & D Gemini & F JAIS\\\midrule
+BmmAIJClfwg & 10.28\% & 3.83\% & 10.89\% & 3.37\% & 4.91\%\\
+GuYMWwxHX\_4 & 2.47\% & 6.79\% & 9.26\% & 0.62\% & 4.32\%\\
+PTdNHvd4IRQ & 8.61\% & 9.87\% & 12.61\% & 3.57\% & 6.09\%\\
+f0vTZYddpj8 & 19.39\% & 23.03\% & 33.94\% & 18.79\% & 20.61\%\\\bottomrule\end{tabular}
+\caption{Recorded per-video WER from the four saved result exports. Lower is better.}\label{tab:asr-video-wer}\end{table}
+
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrrrrr}\toprule Video ID & A Whisper & B Cohere & C Gemma & D Gemini & F JAIS\\\midrule
+BmmAIJClfwg & 4.05\% & 1.88\% & 4.27\% & 1.50\% & 2.18\%\\
+GuYMWwxHX\_4 & 0.74\% & 6.99\% & 4.90\% & 0.25\% & 1.35\%\\
+PTdNHvd4IRQ & 3.26\% & 6.30\% & 4.93\% & 1.89\% & 2.70\%\\
+f0vTZYddpj8 & 9.38\% & 17.50\% & 15.25\% & 10.00\% & 6.63\%\\\bottomrule\end{tabular}
+\caption{Recorded per-video CER from the same exports. Lower is better.}\label{tab:asr-video-cer}\end{table}
+
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrrrrr}\toprule Model & Macro WER & Macro CER & Pooled WER & S/D/I total & Rank caveat\\\midrule
+A Whisper & 10.19\% & 4.36\% & 9.90\% & 144 & primary\\
+B Cohere & 10.88\% & 8.17\% & 8.32\% & 121 & primary\\
+C Gemma & 16.68\% & 7.34\% & 13.88\% & 202 & optional\\
+D Gemini & 6.59\% & 3.41\% & 4.88\% & 71 & optional\\
+F JAIS & 8.98\% & 3.22\% & 7.01\% & 102 & optional\\\bottomrule\end{tabular}
+\caption{Summary of the four video exports. Macro scores are arithmetic means of the four video percentages. Pooled WER uses reference-word counts implied by the stored integer edit totals and four-decimal WER values (652, 162, 476, and 165 words; 1,455 total); those denominators are not explicit CSV columns. CER is macro averaged because character-error counts and reference-character denominators are not exported. S/D/I total is the sum of recorded edit counts and is not normalized.}\label{tab:asr-export-summary}\end{table}
+
+On the primary A/B pair, Whisper has the lower four-video macro WER (10.19\% versus 10.88\%) and macro CER (4.36\% versus 8.17\%), while Cohere has the lower pooled WER (8.32\% versus 9.90\%). Whisper has lower WER on three videos; Cohere is substantially lower on BmmAIJClfwg, which changes the pooled result. Gemini (D) has the lowest recorded WER on all four rows, while JAIS (F) has the lowest four-video macro CER (3.22\%). The selected metric changes the ranking, and four video-level aggregates do not establish a general model winner. The S/D/I counts expose error types but cannot replace normalized rates when reference lengths differ.
+
+\section{Human-reviewed segment subset}
+The review CSVs now contain 20 rows with both \code{human_reviewed_by} and a nonempty \code{final_transcript}: six from BmmAIJClfwg, none from GuYMWwxHX\_4, nine from PTdNHvd4IRQ, and five from f0vTZYddpj8. The f0vTZYddpj8 clips had been automatically flagged for human choice; all five now have reviewer-entered corrected final transcripts, which are used here as gold references as requested by the project owner. All five vote records say \code{word_disagreement}, not insufficient model coverage: every clip has five model outputs, but 6, 6, 1, 2, and 3 aligned word slots respectively remain unresolved (18 total), because no leading choice exceeds 2 of 5 votes; the strict-majority threshold is 3 of 5. Four clips also have separate boundary-review flags and three have low-SNR flags. A post-hoc alignment of the 17 unresolved slots with a nonempty leading token against the corrected text finds 10 exact matches; this supports real transcript ambiguity, but cannot rule out local edit-distance slot-alignment errors. Together these 20 references contain 611 words after the strict normalization implemented by \code{scripts/evaluate_gold_standard.py}. All five models have a transcript for each clip. Using the same normalization for reference and hypothesis, the micro-WER results are:
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrrr}\toprule Model & Word errors / reference words & Micro-WER & Reviewed clips\\\midrule
+A Whisper & 162 / 611 & 26.51\% & 20\\
+B Cohere & 159 / 611 & 26.02\% & 20\\
+C Gemma & 207 / 611 & 33.88\% & 20\\
+D Gemini & 106 / 611 & 17.35\% & 20\\
+F JAIS & 150 / 611 & 24.55\% & 20\\\bottomrule\end{tabular}
+\caption{Micro-WER against reviewer-entered final transcripts on the explicitly human-reviewed subset.}\label{tab:reviewed-model-wer}\end{table}
+
+This subset provides direct evidence against reviewed text, but it is small, covers only three videos, and is not a random sample. Its scores must not be pooled with the four exported video-level results: they use separately identified segments and strict normalization, while the exports omit reference identity. The f0vTZYddpj8 records specifically show automatic status \code{human_choice} and human review status \code{corrected}; flagged status therefore does not disqualify these clips once the human correction is complete. The marked reviewer field makes the subset auditable. Future analyses should continue separating unchanged human-accepted transcripts from corrected transcripts.
+
+\section{Word vote support versus correctness}
+The review CSVs preserve \code{vote_word_slots_json}. Each slot records a leading token, the number of models supporting it, the number eligible to vote, alternatives, and whether the strict-majority voter resolved that position. In these human-reviewed clips, five engines (A/B/C/D/F) contributed. We normalized each reviewed final transcript and each nonempty leading token with strict rules, then aligned the leading-token sequence to the human reference by minimum word edit distance. Accuracy below is the fraction of diagonal, reference-aligned leading tokens that match exactly. Insertions, reference deletions, and slots with no leading token are excluded from this conditional word accuracy; they remain relevant to sequence-level WER. This recomputation includes all five corrected f0vTZYddpj8 segments.
+
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrrr}\toprule Leading-token support & Aligned slots & Correct & Exact accuracy\\\midrule
+1 of 5 & 3 & 1 & 33.3\%\\
+2 of 5 & 33 & 16 & 48.5\%\\
+3 of 5 & 57 & 46 & 80.7\%\\
+4 of 5 & 113 & 100 & 88.5\%\\
+5 of 5 & 399 & 339 & 85.0\%\\
+Total & 605 & 502 & 83.0\%\\\bottomrule\end{tabular}
+\caption{Observed leading-token accuracy by vote support on 20 human-reviewed clips. Support is the count for the top candidate out of five eligible model outputs.}\label{tab:vote-support-accuracy}\end{table}
+
+Higher support generally corresponds to higher correctness through 4/5, but 5/5 is less accurate than 4/5 in this sample. Strict majority begins at 3/5, so 1/5 and 2/5 choices are unresolved leading alternatives, not accepted consensus words. The 1/5 estimate has only three aligned tokens; all token counts are clustered in 20 clips and three source videos, so they are not independent observations. This is an empirical association, not a calibrated confidence curve. Model errors are correlated, and unanimity can reinforce a shared mistake. Report support fraction as well as count when future records have varying numbers of eligible engines.
+
+\section{Accuracy across estimated SNR}
+The SNR JSON provides both WADA and active-frame segmental estimates for the 20 reviewed clips. WADA ranges from 5.18 to 100 dB (median 41.48 dB); segmental SNR ranges from 5.78 to 41.43 dB (median 24.76 dB). These methods disagree sharply for f0vTZYddpj8: WADA is 5.18--13.04 dB, while segmental SNR is 24.38--25.24 dB. The tables therefore show estimator-specific strata separately rather than treating their outputs as interchangeable.
+
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrr|rrrrr}\toprule WADA SNR bin & Clips & Reference words & A Whisper & B Cohere & C Gemma & D Gemini & F JAIS\\\midrule
+$<10$ dB & 3 & 81 & 24.69\% & 29.63\% & 35.80\% & 27.16\% & 25.93\%\\
+10--$<20$ dB & 2 & 84 & 23.81\% & 36.90\% & 47.62\% & 33.33\% & 30.95\%\\
+$\geq20$ dB & 15 & 446 & 27.35\% & 23.32\% & 30.94\% & 12.56\% & 23.09\%\\\bottomrule\end{tabular}
+\caption{Micro-WER by WADA SNR. All below-20 dB clips are from f0vTZYddpj8; the at-least-20 dB group contains BmmAIJClfwg and PTdNHvd4IRQ.}\label{tab:wada-stratified-wer}\end{table}
+Segmental SNR gives a different grouping:
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrr|rrrrr}\toprule Segmental SNR bin & Clips & Reference words & A Whisper & B Cohere & C Gemma & D Gemini & F JAIS\\\midrule
+$<10$ dB & 9 & 202 & 24.26\% & 26.73\% & 29.70\% & 9.41\% & 21.29\%\\
+10--$<20$ dB & 0 & 0 & -- & -- & -- & -- & --\\
+$\geq20$ dB & 11 & 409 & 27.63\% & 25.67\% & 35.94\% & 21.27\% & 26.16\%\\\bottomrule\end{tabular}
+\caption{Micro-WER against human-reviewed reference words by segmental SNR. The below-10 dB group is PTdNHvd4IRQ; the at-least-20 dB group is BmmAIJClfwg and f0vTZYddpj8.}\label{tab:snr-stratified-wer}\end{table}
+
+The SNR pattern is inseparable from recording identity in this subset. WADA places three f0vTZYddpj8 clips below 10 dB and two between 10 and 20 dB, while its high bin contains BmmAIJClfwg and PTdNHvd4IRQ. Segmental SNR places all nine PTdNHvd4IRQ reviewed clips below 10 dB and the six BmmAIJClfwg plus five f0vTZYddpj8 clips at or above 20 dB; the middle bin is empty. Thus WADA and segmental SNR produce conflicting strata for the same f0vTZYddpj8 clips, and video identity is entangled with each bin. The model differences cannot be attributed to noise alone because content, dialect, channel, and video also vary. These estimates are descriptive only, not evidence of robustness.
+
+\section{Interpretation, missing measurements, and updates}
+The review subset supports a preliminary human-reference comparison, while the exports offer four video-level result rows whose reference metadata must be recovered.
+
+When adding result CSVs, preserve the same model-column mapping, scoring normalization, and reference convention, then append a per-video row and recompute macro and pooled WER separately. Save the reference transcript identity, normalization switches/version, and reference word/character counts with future exports. For vote support and SNR, add matching review rows with an explicit human-reviewed reference, word-slot vote JSON, and per-segment SNR JSON joined by \code{segment_id}. Keep each segment's recording ID so later analyses can use recording-clustered uncertainty estimates. Do not infer vote accuracy from model agreement alone or infer an SNR effect from bins containing only one recording.
+
+The four exported result files give Gemini the lowest WER in each video row
+
+% ---- End chapters\14_asr_comparison.tex ----
+
+% ---- Inlined from chapters\15_system_evaluation.tex ----
+\chapter{Overall system evaluation}\label{ch:system-evaluation}
+\section{Repository artifact inventory}
+The metadata directory contains five recording-level JSON records: durations 364 s (BmmAIJClfwg), 135 s (GuYMWwxHX\_4), 347 s (PTdNHvd4IRQ), 429 s (vF4h5Rwdt84), and 76 s (f0vTZYddpj8). The total is 1,351 s (22 min 31 s), far below the assignment total of three recordings of at least one hour each. The saved voting summaries report 70 segments in total (16, 6, 22, 21, and 5); 24 are marked accepted. The new f0vTZYddpj8 summary marks all five segments needs-review, and saved vote-version tags differ across recordings.
+
+\begin{table}[ht]\centering\small
+\begin{tabular}{lrrrrl}\toprule Video ID & Duration (s) & Duration (min) & Summary segments & Summary accepted & Long-form requirement\\\midrule
+BmmAIJClfwg & 364 & 6.07 & 16 & 7 & Not met\\
+GuYMWwxHX\_4 & 135 & 2.25 & 6 & 5 & Not met\\
+PTdNHvd4IRQ & 347 & 5.78 & 22 & 9 & Not met\\
+vF4h5Rwdt84 & 429 & 7.15 & 21 & 3 & Not met\\
+f0vTZYddpj8 & 76 & 1.27 & 5 & 0 & Not met\\\bottomrule\end{tabular}
+\caption{Recording metadata and saved voting summaries as found at inspection. Summary files may predate current code.}\label{tab:recording-inventory}\end{table}
+
+\section{Metrics not established}
+The repository has no verified classification ground truth and no complete, consistently sampled human reference set. Four review CSVs now contain 20 clips with a recorded human reviewer and final transcript (six in BmmAIJClfwg, nine in PTdNHvd4IRQ, and five corrected clips in f0vTZYddpj8); GuYMWwxHX\_4 has no explicitly human-reviewed rows. These support the limited exploratory analysis in Chapter~\ref{ch:asr-comparison}, but do not cover every video or segment. The results folder has four video-level WER/CER exports; the owner confirms their normalization matches \code{check.py}, but the exports do not identify the selected reference files. There are no matched runtime/memory benchmarks. Duration distribution and clean/noisy counts can be computed from records but are not equivalent to segmentation or SNR accuracy. Consequently, the assignment-scale system benchmark remains incomplete.
+
+\section{Recommended evaluation protocol}
+Collect the required three recordings (each at least 60 min) with acquisition permissions and recording provenance. Sample and annotate time-aligned speech/music/silence/mixed spans, boundaries, speaker or dialect metadata where consent permits, human reference text, and quality judgments. Double annotate a subset and adjudicate disagreements. Freeze pipeline/model configs and preserve a manifest. Report class-wise precision/recall/F1, boundary tolerance, segment duration distribution, human-reference WER/CER, agreement versus accuracy, review corrections, SNR method correlation against a defined reference, processing latency, and resource use. Group results by recording before pooling so one long source does not conceal failures elsewhere.
+
+% ---- End chapters\15_system_evaluation.tex ----
+
+% ---- Inlined from chapters\16_limitations.tex ----
+\chapter{Challenges, limitations, and future improvements}\label{ch:limitations}
+\section{Observed limitations}
+Arabic dialect spelling remains underdetermined even after normalization; aggressive letter folding can erase distinctions. VAD uncertainty is converted into the “mixed” label and low-VAD energy into “music,” so sound effects and noise can be mislabeled. Confidence is heuristic, not calibrated. Chunk boundaries reset VAD state and incomplete final windows are discarded. Segmentation relies on a relative energy drop and Whisper timestamps; noisy, continuous, music-backed speech may have no acceptable pause. Strict mode preserves the remainder but can exceed the nominal maximum duration. Whisper word times can be inaccurate; fallback locations are flagged rather than certified. The synchronized guide is based on the earlier Whisper timestamp pass, not a forced alignment of every model's text, and historic segment manifests created before word timings were stored do not contain the guide data.
+
+WADA assumes a model of amplitude distributions; segmental SNR's quietest internal frames can still contain speech. A room-tone reference depends on classification accuracy. ASR hypotheses can hallucinate or share correlated errors. Cohere exposes no confidence in the wrapper. Diarization labels are anonymous and can vary between runs; overlapping speech and short turns can produce uncertain boundaries or transcripts. Turn transcription is a separate ASR pass and does not make the diarization labels verified speaker identities. The available artifact set is very small, and long-form assignment conditions are absent. The current README and requirements are not a fully locked reproducible environment, and online source availability, browser cookies, model access, accelerator drivers and external local services can affect execution.
+
+\section{Practical improvements}
+Calibrate classifier confidence on human-labelled recordings; use a dedicated audio event classifier if music/silence semantics are required. Consider overlap-aware chunking and explicit state reconciliation at VAD chunk seams. Evaluate boundary recall against manually annotated speech and word intervals; keep strict-mode flags visible. Add a structured reference-transcript dataset, model revision hashes, config snapshots, inference timing and resource logs. Run paired statistical comparison with confidence intervals and domain/dialect strata. Lock dependencies, document OS/GPU versions, and add safe resumability/manifest validation. Improve CSV schema/version migrations and consider a transactional database only if concurrent reviewers or large-scale query needs warrant it.
+
+% ---- End chapters\16_limitations.tex ----
+
+\part{Reproducibility and developer documentation}
+
+% ---- Inlined from chapters\17_installation.tex ----
+\chapter{Installation and execution}\label{ch:installation}
+\section{Prerequisites and environment}
+The README specifies Python 3.13, FFmpeg/ffprobe, Deno 2.9+ for yt-dlp JavaScript challenge solving, and Git. A virtual environment can be created in PowerShell from the repository root:
+\begin{lstlisting}[language=bash]
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+\end{lstlisting}
+FFmpeg and Deno are external executables and must be on \code{PATH}. The README's sample checkout path is machine-specific and should be replaced with the actual repository path. The repository's current \code{requirements.txt} includes NumPy, SciPy, SoundFile, librosa, pydub, pandas, Matplotlib, tqdm, yt-dlp, faster-whisper, Transformers, Silero VAD, jiwer, Streamlit, Google GenAI, requests and dotenv. Versions are not comprehensively pinned.
+
+\section{Commands}
+From repository root, process a YouTube source or local media file:
+\begin{lstlisting}[language=bash]
+python src/pipeline.py "https://www.youtube.com/watch?v=VIDEO_ID"
+python src/pipeline.py "C:\\audio\\lecture.mp4" --no-transcribe
+python src/pipeline.py "C:\\audio\\lecture.mp4" --max-segments 10
+streamlit run app_pipeline_dashboard.py
+streamlit run review_app.py
+\end{lstlisting}
+When calling Python API \code{run_pipeline} directly, transcription defaults to off; the CLI/dashboard determine whether to enable it. The paired local ASR uses CUDA FP16 for Whisper and CUDA FP16 or CPU FP32 for Cohere. Optional diarization requires the separate \code{requirements-diarization.txt} environment, \code{DIARIZATION_PYTHON} pointing to that environment's interpreter, and a Hugging Face token after accepting the pyannote model conditions. The worker can use CUDA when its PyTorch environment can access the GPU; otherwise select CPU or automatic detection in the dashboard. Optional Gemini requires \code{GEMINI_API_KEY}; Jais requires its local patched llama.cpp server and model; Gemma/Ollama helpers require their respective local runtimes. Exact command-line options should be checked with \code{python src/pipeline.py --help} against the current checkout.
+
+\section{Troubleshooting and reproducibility}
+If ingestion reports cookie database access failure, close the browser or set \code{YTDLP_COOKIES_FROM_BROWSER} to another supported browser or empty string. Validate \code{ffmpeg -version}, \code{ffprobe -version}, \code{python --version}, and \code{deno --version}. A model download/access issue can be independent of package installation. Audio sample-rate/channel/subtype mismatch is an intentional validation failure. Keep \code{.env} local and do not include keys in CSVs or source control. Reproducible comparisons should record exact model revision, dependency lock, GPU model/driver, decode parameters, run limits, normalizer/voter version, and seed where applicable.
+
+% ---- End chapters\17_installation.tex ----
+
+% ---- Inlined from chapters\18_code_reference.tex ----
+\chapter{Complete codebase reference}\label{ch:code-reference}
+\section{Core source modules}
+\begin{description}[style=nextline,leftmargin=34mm]
+\item[\code{src/pipeline.py}] \code{resolve_source}, \code{run_pipeline}, and interactive/CLI entry points; stage ordering, callbacks, archival and output manifest.
+\item[\code{src/ingest.py}] yt-dlp metadata, download/reuse, cookie retry, metadata record and JSON persistence.
+\item[\code{src/local_ingest.py}] local validation, SHA-256 identity, safe copy, extraction and metadata.
+\item[\code{src/audio_extractor.py}] FFmpeg process construction, temporary output, atomic promotion, WAV validation.
+\item[\code{src/visualizer.py}] waveform/spectrogram window loading, static plots and whole-file envelope.
+\item[\code{src/classifier.py}] Silero loading, frame energy/flatness, chunked VAD mapping, label fusion and region merging.
+\item[\code{src/transcriber.py}] Whisper/Cohere and optional model loaders, per-file inference, model lifecycle, resume/save operations, quality flags and Whisper timing.
+\item[\code{src/segmenter.py}] pause/run detection, word-gap candidates, cut ranking, strict fallback behavior, clip export, Whisper word-time metadata and manifest.
+\item[\code{src/snr_estimator.py}] WADA table/inversion, frame-power estimator, recording-silence reference and JSON records.
+\item[\code{src/normalizer.py}] Unicode cleanup, Arabic letter/digit/number rules, versioned normalized fields.
+\item[\code{src/evaluator.py}] edit distance, WER/CER diagnostics, triage and quality summaries.
+\item[\code{src/voter.py}] multi-model normalized word alignment, strict majority and raw spelling selection.
+\item[\code{src/review_store.py}] CSV schema, assembly, queue/status, edit operations, split/merge and audit log.
+\item[\code{review_app.py}] standalone Streamlit audio review page.
+\item[\code{app_pipeline_dashboard.py}] larger integrated acquisition/pipeline/review interface, plots, optional API/model actions and export views.
+\item[\code{src/diarizer.py}, \code{src/diarization_worker.py}] optional full-recording pyannote diarization, speaker-turn-to-clip mapping, selected-engine turn transcription, and isolated worker.
+\item[\code{src/speaker_id.py}] separate CLI-only SpeechBrain embeddings, enrollment, cosine matching, threshold/margin checks and registry; it is not called by the dashboard diarization page.
+\item[\code{src/arabic_assistant.py}] optional local Ollama MSA rewrite and summary of reviewed transcripts.
+\end{description}
+
+\section{Scripts, tests, and data files}
+The current \code{results/*_results.csv} files match its compact video-level export, which omits reference identity and normalization settings; the project owner confirms the four current exports used the settings listed in \code{NORM_OPTIONS}.
+
+Root setup files are \code{Readme.md}, \code{requirements*.txt}, \code{CLOUD_ASR_SETUP.md}, \code{.env.example}, and \code{.gitignore}. \code{data/processed/*_regions.json}, \code{metadata/*.json} and \code{results/*.csv} are runtime artifacts rather than source. The \code{llama.cpp-jais/} subtree is a vendored/working external dependency area and is not part of the Python core; generated documentation intentionally does not analyze its entire source tree.
+
+\section{Reading a difficult stage end to end}
+To understand an exported clip, begin with \code{pipeline.run_pipeline}: it receives the ingestion metadata's processed path, calls classifier, passes \code{word_timestamps_by_region} to \code{export_segments}, and initializes transcript rows from the returned list. Follow \code{segmenter.find_cut_point_details} for candidates and status; \code{segment_speech_region} converts cuts to padded bounds; \code{export_segments} writes PCM clips and manifest. Then \code{snr_estimator.compute_snr_for_video} joins on segment filename; \code{transcriber} updates transcript JSON; normalizer/evaluator/voter enrich those same segment objects. \code{review_store.ensure_csv} joins JSON sources by ID and preserves manual edits on refresh. This ID-based chain is the principal data lineage.
+
+% ---- End chapters\18_code_reference.tex ----
+
+% ---- Inlined from chapters\19_extensibility.tex ----
+\chapter{Maintenance and extensibility}\label{ch:extensibility}
+\section{Adding an ASR engine}
+Add a loader and one-clip function in \code{transcriber.py}, use a stable \code{asr_*_engine} tag and fields, validate audio format, store language/status/errors, and integrate model unload/resume behavior. Extend the pipeline with an explicit opt-in flag, then add a mapping in \code{review_store.CSV_COLUMNS} and \code{ensure_csv}/\code{load_clips}. Add the output field to normalizer's \code{TEXT_FIELDS} if it should participate in canonical comparison, and add it to voter model fields if it should count toward consensus. Document privacy, hardware, licensing and model revision. Add a test only when a developer requests/undertakes the corresponding implementation change.
+
+\section{Changing processing policies}
+Classification thresholds and frame rates live in \code{classifier.py}; the classifier consumes 16 kHz mono and its \code{classify_frames} labels should be evaluated on reference annotations before changing thresholds. Segment duration, pause depth, minimum pause, frame size, search windows, padding and candidate weights live in \code{segmenter.py}; changing one may affect historic metadata semantics, so boundary method/version should be incremented. SNR method settings and clean/noisy policy are split between \code{snr_estimator.py}, \code{evaluator.py}, and \code{review_store.py}; keep their distinct meanings explicit. Normalization edits belong in \code{normalizer.py} and require a version bump because comparison and vote outcomes can change.
+
+\section{Extending the review/corpus layer}
+The CSV review store is a compact portable design. New annotations should be represented consistently in schema, initialization, load/merge, edit APIs, and dashboard controls; preserve reviewer fields and change logs on refresh. If concurrent writes or dataset-wide queries become common, introduce a migration plan rather than silently replacing CSV authority. Add dialect labels or richer source licensing only with documented collection policy and consistent recording metadata.
+
+% ---- End chapters\19_extensibility.tex ----
+
+\appendix
+% ---- Inlined from appendices\traceability.tex ----
+\chapter{Assignment requirements traceability}\label{app:trace}
+The assignment PDF was not found in the repository/workspace. The requirement wording below is taken from the user-supplied assignment description and is not an independent quotation from a PDF. Status describes the current code/artifacts, not intentions.
+\small
+\begin{longtable}{p{43mm}p{53mm}p{36mm}p{21mm}p{36mm}}\toprule Assignment requirement & Actual implementation & Source/function & Status & Deviation / limitation\\\midrule\endhead
+Download online videos & yt-dlp downloads best audio stream and metadata & \code{src/ingest.py: ingest_video, download_audio} & Implemented & Audio stream is downloaded; not a general video archive.\\
+Extract 16 kHz mono PCM-16 & FFmpeg resampling/downmix/sample format plus SoundFile validation & \code{src/audio_extractor.py} & Implemented & Conversion and validation present.\\
+Spectrogram-based interface & Static plots in pipeline; dashboard spectrograms; standalone review primarily playback & \code{src/visualizer.py}, \code{app_pipeline_dashboard.py}, \code{review_app.py} & Partially implemented & Not the core review interface; no claim of spectral annotation editor.\\
+Speech/music/silence/mixed classes & Silero probability + RMS threshold rules & \code{src/classifier.py: classify_frames} & Partially implemented & Music/mixed are heuristic residual/uncertain labels; no learned four-class model.\\
+Classification confidence & Heuristic values per frame, duration-averaged by region & \code{src/classifier.py} & Partially implemented & Not calibrated probabilities.\\
+Manual boundary adjustment & Review store accepts start/end; visible standalone app has no boundary controls & \code{src/review_store.py:update_review}, dashboard & Partially implemented & UI exposure is limited; no waveform dragging confirmed.\\
+5--15 s speech/mixed segments & Defaults in current segmenter/pipeline & \code{src/segmenter.py}, \code{src/pipeline.py} & Implemented & Strict mode may preserve a longer remainder; old manifests show 15--20 s.\\
+Cut at real pauses & Relative energy pause candidates plus Whisper word gaps & \code{src/segmenter.py: find_cut_point_details} & Partially implemented & Fallback/end shortcut can be unverified; silence is not guaranteed.\\
+Preserve 0.1--0.2 s boundary silence & 0.15 s at region edges; internal pad capped by 40\% of pause & \code{src/segmenter.py} & Partially implemented & Internal clip padding often less than 0.1 s to avoid crossing adjacent words.\\
+Two SNR methods & WADA-SNR and frame-energy active speech & \code{src/snr_estimator.py} & Implemented & Estimates have distribution/noise-reference limitations.\\
+Classify segments clean/noisy & CSV initialized clean at WADA $\geq20$ dB; otherwise noisy; reviewer may edit & \code{src/review_store.py:ensure_csv} & Partially implemented & No single calibrated quality classifier; evaluator also uses 10 dB flag.\\
+Two ASR systems & Whisper and Cohere Arabic local defaults & \code{src/transcriber.py}, \code{src/pipeline.py} & Implemented & Optional Gemma/Gemini/Jais also exist.\\
+Normalize Arabic transcripts & Unicode and rule-based Arabic/number canonicalization & \code{src/normalizer.py} & Implemented & Lossy folds; raw fields preserved.\\
+Compare using jiwer & Optional jiwer used for A-vs-B classic WER/CER; custom edit distance fallback and triage & \code{src/evaluator.py} & Partially implemented & Not exclusively jiwer; no human reference scoring by default.\\
+Accept agreement; minor differences reviewed; major differences difficult & Current symmetric triage and separate multi-model voting & \code{src/evaluator.py}, \code{src/voter.py} & Partially implemented & Voting additionally allows >2 engines; algorithm version matters.\\
+Human override & CSV review can accept/correct/reject, edit label/quality and text & \code{review_app.py}, \code{src/review_store.py} & Implemented & Full boundary/split/merge controls vary by interface.\\
+Three videos, each at least one hour & Four recording metadata entries; all 135--429 s & \code{metadata/*.json} & Not implemented & Required long-form dataset absent.\\
+Store metadata/transcripts as CSV & Per-video review CSV; pipeline source records primarily JSON & \code{src/review_store.py}, \code{metadata/*_review.csv} & Partially implemented & Not all processing metadata is stored in CSV.\\
+\bottomrule\end{longtable}
+\normalsize
+
+% ---- End appendices\traceability.tex ----
+
+% ---- Inlined from appendices\glossary.tex ----
+\chapter{Glossary}\label{app:glossary}
+\begin{description}[style=nextline,leftmargin=30mm]
+\item[ASR] Automatic speech recognition: mapping audio to a textual sequence.
+\item[Boundary] A timestamp delimiting an audio region or segment.
+\item[CER] Character error rate, edit count divided by reference character count.
+\item[Corpus] An organized collection of speech recordings and associated annotations.
+\item[dBFS] Decibels relative to digital full scale; 0 dBFS is the maximum representable digital level.
+\item[Diarization] Assigning anonymous speaker labels to time intervals within one recording; it does not by itself identify people.
+\item[FFT] Fast Fourier transform, an efficient algorithm for discrete Fourier analysis.
+\item[Human reference] Transcript created or verified by a person against the original audio.
+\item[PCM] Pulse-code modulation, a sampled and quantized representation of audio.
+\item[RMS] Root mean square, an amplitude measure derived from mean squared samples.
+\item[RTF] Real-time factor: processing duration divided by audio duration.
+\item[SNR] Signal-to-noise ratio, typically expressed as a power ratio in decibels.
+\item[STFT] Short-time Fourier transform, Fourier analysis over sliding windowed frames.
+\item[Speaker identification] Matching a speaker across recordings to an enrolled identity; distinct from within-recording diarization.
+\item[Speaker turn] A time interval attributed to one diarized speaker, optionally paired with a separately generated transcript.
+\item[VAD] Voice activity detection: classification of short audio spans as speech or non-speech.
+\item[WER] Word error rate: substitutions plus deletions plus insertions divided by reference words.
+\end{description}
+
+% ---- End appendices\glossary.tex ----
+
+% ---- Inlined from appendices\configuration.tex ----
+\chapter{Configuration and equation reference}\label{app:configuration}
+\section{Key implementation values}
+\begin{longtable}{p{47mm}p{40mm}p{65mm}}\toprule Setting & Current source default & Meaning\\\midrule\endhead
+Classifier sample/frame & 16,000 Hz / 800 samples & 50 ms RMS energy analysis.\\
+Silero input window & 512 samples & 32 ms speech probability windows.\\
+Silence/VAD thresholds & $-31$ dBFS; 0.3/0.5 & Rule fusion in classifier.\\
+Minimum region & 1.5 s & Short label spans absorbed into neighbors.\\
+Segment bounds & 5--15 s & Current segmenter defaults.\\
+Cut frame / minimum pause & 320 samples / 0.15 s & 20 ms analysis, eight frames nominally.\\
+Pause depth / speech percentile & 15 dB / 75th & Relative pause threshold.\\
+Outer padding / internal cap & 0.15 s / 40\% of pause & Segment boundaries.\\
+Whisper & large-v3-turbo; CUDA FP16; beam 5 & Ordinary inference settings.\\
+Cohere & Arabic 07-2026; max 256 tokens & CUDA FP16 or CPU FP32.\\
+WADA range & -20 to 100 dB & Lookup-table inversion range.\\
+Segmental SNR & 50 ms; quietest 10\%; active +3 dB & Frame-power method.\\
+Quality CSV default & WADA $\geq20$ dB = clean & Human-editable initial class.\\
+Evaluation low-SNR flag & WADA $<10$ dB & Independent quality flag.\\
+Normalization version & norm\_v6\_number\_word\_variants\_prefixes & Current code constant; data may carry earlier versions.\\
+\bottomrule\end{longtable}
+
+\section{Core equations}
+RMS and dBFS: $R=\sqrt{L^{-1}\sum_{n=0}^{L-1}x_n^2}$ and $E=20\log_{10}(\max(R,\epsilon))$. Sample time: $t=n/f_s$. STFT: Equation~\ref{eq:stft}. WADA statistic: $G=\ln\mathrm{E}|z|-\mathrm{E}\ln|z|$. SNR: Equation~\ref{eq:snr}. WER: Equation~\ref{eq:wer}. Candidate score: Equation~\ref{eq:cuts}.
+
+\section{Environment variables}
+\begin{longtable}{p{53mm}p{45mm}p{52mm}}\toprule Variable & Default/role & Notes\\\midrule\endhead
+\code{YTDLP_COOKIES_FROM_BROWSER} & \code{chrome} & Empty disables browser cookies.\\
+\code{GEMINI_API_KEY} & unset & Enables optional Gemini API. Keep secret.\\
+\code{GEMINI_ASR_MODEL} & \code{gemini-3.5-transcribe} & Optional API model selector.\\
+\code{JAIS_ASR_BASE_URL} & \code{http://127.0.0.1:8080} & Optional local server endpoint.\\
+\code{DIARIZATION_PYTHON} & unset & Interpreter for optional isolated worker.\\
+\code{HF_TOKEN} / \code{HUGGINGFACE_TOKEN} & unset & Hugging Face access for the gated pyannote diarization model; accept its model conditions first.\\
+\code{GEMMA_OLLAMA_MODEL}, \code{GEMMA_OLLAMA_URL}, \code{GEMMA_OLLAMA_NUM_CTX} & README defaults & Review-only helper configuration.\\\bottomrule\end{longtable}
+
+% ---- End appendices\configuration.tex ----
+
+\begin{thebibliography}{99}
+\addcontentsline{toc}{chapter}{References}
+\bibitem{allen1977stft} J. B. Allen, ``Short Term Spectral Analysis, Synthesis, and Modification by Discrete Fourier Transform,'' \emph{IEEE Transactions on Acoustics, Speech, and Signal Processing}, vol. 25, no. 3, pp. 235--238, 1977. doi:10.1109/TASSP.1977.1162950.
+\bibitem{radford2022whisper} A. Radford et al., ``Robust Speech Recognition via Large-Scale Weak Supervision,'' in \emph{Proceedings of ICML}, vol. 202, pp. 28492--28518, 2023. arXiv:2212.04356.
+\bibitem{kim2008wada} C. Kim and R. M. Stern, ``Waveform Amplitude Distribution Analysis and Its Application to Speech Recognition in Noise,'' in \emph{Proceedings of ICASSP}, pp. 3653--3656, 2008. doi:10.1109/ICASSP.2008.4518401.
+\bibitem{silero_vad} Silero Team, \emph{Silero VAD}, official source repository. \url{https://github.com/snakers4/silero-vad} (accessed 2026-12-14).
+\bibitem{faster_whisper} SYSTRAN, \emph{faster-whisper: Faster Whisper transcription with CTranslate2}, official source repository. \url{https://github.com/SYSTRAN/faster-whisper} (accessed 2026-12-14).
+\bibitem{cohere_arabic_model} Cohere Labs, \emph{Cohere Transcribe Arabic 07-2026 Model Card}. \url{https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026} (accessed 2026-12-14).
+\bibitem{cohere_transcribe_docs} Cohere, \emph{Transcribe Speech Recognition Models}. \url{https://docs.cohere.com/docs/transcribe} (accessed 2026-12-14).
+\bibitem{jiwer} A. Morris, \emph{jiwer: Evaluate speech recognition systems}, project documentation. \url{https://github.com/jitsi/jiwer} (accessed 2026-12-14).
+\bibitem{ffmpeg} FFmpeg Developers, \emph{FFmpeg Documentation}. \url{https://ffmpeg.org/documentation.html} (accessed 2026-12-14).
+\bibitem{yt_dlp} yt-dlp contributors, \emph{yt-dlp Documentation}. \url{https://github.com/yt-dlp/yt-dlp} (accessed 2026-12-14).
+\end{thebibliography}
+\end{document}
+
+
+
+
+

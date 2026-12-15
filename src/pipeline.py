@@ -303,7 +303,6 @@ def run_pipeline(
     run_gemma_asr: bool = False,
     run_gemini_asr: bool = False,
     run_jais_asr: bool = False,
-    run_diarization: bool = False,
 ) -> dict:
     """
     Execute the complete Arabic speech corpus pipeline.
@@ -332,9 +331,6 @@ def run_pipeline(
     transcription_language:
         ``auto`` uses Whisper's language detection and routes Cohere to Arabic
         or English per segment. ``ar`` and ``en`` force that language.
-
-    run_diarization:
-        Run local speaker diarization and create reviewed speaker-turn transcripts.
 
     run_gemini_asr / run_jais_asr:
         Optionally compare Gemini with a local Jais-ASR server.
@@ -693,76 +689,6 @@ def run_pipeline(
                     )
                     report_stage(
                         "Stage 7/9 · Gemini unavailable; continuing with saved model outputs"
-                    )
-
-            if run_diarization:
-                try:
-                    from src import diarizer
-
-                    report_stage("Stage 7/9 · identifying speaker turns in the full recording")
-                    diarization_result = diarizer.diarize_recording(wav_path)
-                    diarization_path = diarizer.save_diarization(video_id, diarization_result)
-                    diarized_segments = diarizer.map_turns_to_segments(
-                        diarization_result["turns"], segments
-                    )
-
-                    # Run turn-level ASR only for the selected ASR subset when a limit is set.
-                    turn_segment_count = (
-                        min(len(diarized_segments), int(transcription_limit))
-                        if transcription_limit is not None else len(diarized_segments)
-                    )
-                    transcript_records = transcriber.load_records(transcripts_path)
-                    turn_languages = {
-                        record.get("segment_id"): (
-                            record.get("asr_a_language") or record.get("asr_b_language") or ""
-                        )
-                        for record in transcript_records
-                    }
-                    whisper_for_turns = None
-                    try:
-                        whisper_for_turns = transcriber.load_whisper()
-                        transcribed_turn_segments = diarizer.transcribe_turn_text(
-                            wav_path,
-                            diarized_segments[:turn_segment_count],
-                            whisper_for_turns,
-                            language=transcription_language,
-                            segment_languages=turn_languages,
-                        )
-                    finally:
-                        if whisper_for_turns is not None:
-                            del whisper_for_turns
-                            transcriber.unload_model()
-
-                    transcribed_by_id = {
-                        segment["segment_id"]: segment
-                        for segment in transcribed_turn_segments
-                    }
-                    diarized_segments = [
-                        transcribed_by_id.get(segment["segment_id"], segment)
-                        for segment in diarized_segments
-                    ]
-                    segments_manifest = METADATA_DIR / f"{video_id}_segments.json"
-                    with segments_manifest.open("w", encoding="utf-8") as handle:
-                        json.dump(diarized_segments, handle, ensure_ascii=False, indent=2)
-                    segment_turns = {
-                        segment["segment_id"]: segment.get("speaker_turns", [])
-                        for segment in diarized_segments
-                    }
-                    for record in transcript_records:
-                        record["speaker_turns"] = segment_turns.get(record.get("segment_id"), [])
-                    transcriber.save_records(transcripts_path, transcript_records)
-                    segments = diarized_segments
-                    print(
-                        f"[pipeline] Speaker turns saved to {diarization_path}; "
-                        f"mapped across {len(segments)} segments."
-                    )
-                except Exception as exc:
-                    print(
-                        "[pipeline] Speaker diarization failed; continuing with "
-                        f"the saved ASR transcripts. Details: {exc}"
-                    )
-                    report_stage(
-                        "Stage 7/9 · speaker diarization unavailable; continuing with ASR results"
                     )
 
             # Confirm the transcript file still exists.

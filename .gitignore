@@ -36,3 +36,5 @@ metadata/
 # Local cache
 .cache/
 speakers/registry.json
+
+results/

@@ -18,7 +18,7 @@ language, so the remaining differences are real ones. It is purely rule-based
 (no model, no randomness), idempotent, and NEVER overwrites raw text: results go
 into separate *_text_norm fields.
 
-The rules (norm_v4)
+The rules (norm_v6)
 -------------------
  1. Unicode NFKC (folds Arabic presentation forms such as the lam-alef ligature).
  2. Remove invisible direction/format characters, tatweel (ـ) and all diacritics.
@@ -65,7 +65,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 METADATA_DIR = PROJECT_ROOT / "metadata"
 
-NORM_VERSION = "norm_v4_number_eight_variants"
+NORM_VERSION = "norm_v6_number_word_variants_prefixes"
 TEXT_FIELDS = tuple(f"asr_{letter}_text" for letter in "abcdef")
 _ARABIC_LANGUAGE_CODES = {"ar", "eg"}  # ar-EG collapses to ar; Jais uses EG.
 
@@ -216,6 +216,76 @@ def _canonicalize_eight_word_forms(text: str) -> str:
     return " ".join(canonical)
 
 
+_NUMBER_WORD_FORMS = {
+    # Units (spellings here are after _map_chars: ة -> ه, hamza carriers fold).
+    "صفر": "صفر", "واحد": "واحد", "واحده": "واحده",
+    "اثنين": "اثنين", "اتنين": "اثنين", "تنين": "اثنين",
+    "ثلاثه": "ثلاثه", "ثلاث": "ثلاثه", "تلاته": "ثلاثه", "تلات": "ثلاثه",
+    "اربعه": "اربعه", "اربع": "اربعه",
+    "خمسه": "خمسه", "خمس": "خمسه",
+    "سته": "سته", "ست": "سته",
+    "سبعه": "سبعه", "سبع": "سبعه",
+    "ثمانيه": "ثمانيه", "ثماني": "ثمانيه", "تماني": "ثمانيه", "تمانيه": "ثمانيه",
+    "تسعه": "تسعه", "تسع": "تسعه",
+    # Ten and teens, including common Egyptian spoken contractions.
+    "عشره": "عشره", "عشر": "عشره",
+    "حداشر": "احد عشر", "حدعشر": "احد عشر",
+    "اتناشر": "اثني عشر", "اتنعشر": "اثني عشر", "اثناشر": "اثني عشر",
+    "تلتاشر": "ثلاثه عشر", "تلاتاشر": "ثلاثه عشر",
+    "اربعتاشر": "اربعه عشر", "خمستاشر": "خمسه عشر",
+    "ستاشر": "سته عشر", "سبعتاشر": "سبعه عشر",
+    "تمنتاشر": "ثمانيه عشر", "تمانتاشر": "ثمانيه عشر",
+    "تسعتاشر": "تسعه عشر",
+    # Tens: normalize colloquial/masculine endings to the project spelling.
+    "عشرين": "عشرين", "عشرون": "عشرين",
+    "ثلاثين": "ثلاثين", "ثلاثون": "ثلاثين", "تلاتين": "ثلاثين", "تلاتون": "ثلاثين",
+    "اربعين": "اربعين", "اربعون": "اربعين",
+    "خمسين": "خمسين", "خمسون": "خمسين",
+    "ستين": "ستين", "ستون": "ستين",
+    "سبعين": "سبعين", "سبعون": "سبعين",
+    "ثمانين": "ثمانين", "ثمانون": "ثمانين",
+    "تسعين": "تسعين", "تسعون": "تسعين",
+    # Hundreds and common written/dialect variants for 100 and 200+.
+    "مائه": "مائه", "ميه": "مائه",
+    "مايتين": "مايتين", "ميتين": "مايتين",
+    "ثلاثمائه": "ثلاثمائه", "تلتميه": "ثلاثمائه", "ثلاثميه": "ثلاثمائه",
+    "اربعمائه": "اربعمائه", "خمسمائه": "خمسمائه", "ستمائه": "ستمائه",
+    "سبعمائه": "سبعمائه", "ثمانمائه": "ثمانمائه", "تسعمائه": "تسعمائه",
+    # Scale words used by number_to_arabic_words.
+    "الف": "الف", "الفين": "الفين", "الاف": "الاف",
+    "مليون": "مليون", "مليونين": "مليونين", "ملايين": "ملايين",
+}
+_NUMBER_WORD_PREFIX_CHARS = frozenset("وبفلك")
+
+
+def _canonicalize_number_word_forms(text: str) -> str:
+    """Canonicalize common number-word variants, retaining attached clitics.
+
+    Digit runs are expanded first, so this also aligns word spellings with the
+    existing digit-to-words output. Prefixes such as و/ب/ف/ل/ك stay attached
+    (e.g. ب5 and بخمس both normalize to بخمسه).
+    """
+    canonical: List[str] = []
+    for token in text.split():
+        matched = False
+        # Arabic may attach a conjunction plus a preposition to the first word.
+        for cut in range(min(2, len(token)) + 1):
+            prefix, stem = token[:cut], token[cut:]
+            if any(char not in _NUMBER_WORD_PREFIX_CHARS for char in prefix):
+                continue
+            replacement = _NUMBER_WORD_FORMS.get(stem)
+            if replacement is None:
+                continue
+            replacement_words = replacement.split()
+            canonical.append(prefix + replacement_words[0])
+            canonical.extend(replacement_words[1:])
+            matched = True
+            break
+        if not matched:
+            canonical.append(token)
+    return " ".join(canonical)
+
+
 def canonicalize_arabic_waw_spacing(text: Optional[str]) -> Optional[str]:
     """Join a standalone Arabic conjunction و to the following Arabic word.
 
@@ -289,6 +359,7 @@ def _normalize(
     s = _map_chars(s)                                          # the number words need the same spelling rules
     if arabic_rules:
         s = _canonicalize_eight_word_forms(s)
+        s = _canonicalize_number_word_forms(s)
     s = re.sub(r"[^\w\s]|_", " ", s)                           # punctuation / symbols -> space
     s = re.sub(r"\s+", " ", s).strip()
     s = canonicalize_arabic_waw_spacing(s) or ""

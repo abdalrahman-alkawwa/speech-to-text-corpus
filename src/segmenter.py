@@ -1,41 +1,3 @@
-"""
-src/segmenter.py  -  Stage 5: Speech Segmentation (v2: pause-based cuts)
-=========================================================================
-
-Turns Stage 4 speech/mixed regions into clips within a configurable preferred
-duration range. The default range is 5-15 seconds. Internal cuts are placed at
-detected pauses to reduce the risk of cutting a word; this acoustic heuristic
-cannot guarantee word alignment when the recording contains no clear pause.
-
-What changed from v1 (and why)
-------------------------------
-v1 cut at the single quietest 50 ms frame and then added 0.15 s of padding on
-BOTH sides of EVERY cut.  That is right for the outer edges of a region (silence
-follows) but wrong for a cut through continuous speech: when the pause at the
-cut is shorter than 0.3 s, each clip's padding reaches into the neighbouring
-word, so a clip ends with the first syllable of the next word and the next clip
-starts with the tail of the previous one.  v1 also judged "is this a clean cut?"
-with a fixed -28 dBFS, which says nothing about how loud THIS recording is.
-
-v2:
- 1. Finds real PAUSES: runs of 20 ms frames that are at least PAUSE_DEPTH_DB below
-    the local speech level and last at least MIN_PAUSE_SEC.  Closures inside words
-    (stops such as b/t/k) are shorter than that and are ignored.
- 2. Searches the interior of the user's selected duration range first, then
-     widens the search within that range. It combines pause candidates with
-     Whisper's gaps between adjacent words, rejects cuts inside timestamped
-     words, and scores remaining candidates by pause quality, alignment
-     confidence, and distance from the target duration.
- 3. At an internal cut, padding is limited to 40 % of the pause length (so it stays
-    inside the pause).  The full 0.15 s cushion is kept only at the outer edges of a
-    region.
- 4. "auto_verified" now means "cut sits in a real pause"; each segment also records
-    pause_ms and pause_depth_db so you can audit it.
-
-Public names kept from v1: find_best_cut_point (2-tuple), find_best_cut_point_with_energy
-(3-tuple), segment_speech_region, export_segments (same signature and record fields,
-plus cut_energy_db, pause_ms, pause_depth_db).  boundary_method is now "energy_pause_v2".
-"""
 
 # Import sys so the project root can be added to Python's module search path.
 import sys
@@ -910,6 +872,17 @@ def export_segments(
 
     # Create a list that will hold the final metadata records for exported segments.
     records: List[Dict[str, Any]] = []
+    # Keep the Whisper alignment words with each clip so review tools can show
+    # the timed transcript without running another ASR pass. These are visual
+    # timing hints; they do not alter any model or final transcript text.
+    all_word_timestamps = sorted(
+        (
+            word
+            for region_words in (word_timestamps_by_region or [])
+            for word in (region_words or [])
+        ),
+        key=lambda word: (float(word.get("start_sec", 0.0)), float(word.get("end_sec", 0.0))),
+    )
     # Loop over every segment definition, numbering the output segments from one.
     for idx, d in enumerate(all_defs, start=1):
         # Build a zero-padded segment ID using the video ID and a six-digit sequence number.
@@ -920,6 +893,19 @@ def export_segments(
         clip = audio[int(d["start_sec"] * sr):int(d["end_sec"] * sr)]
         # Write the extracted clip as a 16-bit PCM WAV file at the original sample rate.
         sf.write(str(segment_path), clip, sr, subtype="PCM_16")
+        segment_start = float(d["start_sec"])
+        segment_end = float(d["end_sec"])
+        timed_words = [
+            {
+                "text": str(word.get("text") or ""),
+                "start_sec": float(word["start_sec"]),
+                "end_sec": float(word["end_sec"]),
+            }
+            for word in all_word_timestamps
+            if word.get("start_sec") is not None
+            and word.get("end_sec") is not None
+            and segment_start <= 0.5 * (float(word["start_sec"]) + float(word["end_sec"])) <= segment_end
+        ]
         # Begin a metadata dictionary for the newly exported clip.
         records.append({
             # Store the source video identifier.
@@ -953,6 +939,7 @@ def export_segments(
             "pause_ms": d.get("pause_ms"),
             # Store the detected pause depth in decibels when available.
             "pause_depth_db": d.get("pause_depth_db"),
+            "whisper_word_timestamps": timed_words,
         # Finish adding this segment's record to the records list.
         })
 

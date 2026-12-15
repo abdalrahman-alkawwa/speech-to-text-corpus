@@ -1,16 +1,116 @@
 """Optional local LLM functions for Arabic MSA rewriting and summarization."""
 
 import json
+import logging
 import os
 from typing import Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemma4:e2b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_NUM_CTX = 2048
-CHUNK_SIZE = 8
+
+# Chunk by characters, not by segment count: Arabic tokenizes heavily, and a
+# fixed number of segments can overflow num_ctx. Ollama silently drops the
+# start of an over-long prompt, so keep chunks comfortably below the limit.
+CHUNK_CHARS = 3000
+MERGE_CHARS = 3000
+MAX_MERGE_PASSES = 6
+
+MSA_OPEN = "<فصحى>"
+MSA_CLOSE = "</فصحى>"
+
+MSA_RULES = (
+    "أنت محرر لغوي. مهمتك تحويل نص منطوق بالعامية العربية إلى العربية الفصحى الحديثة.\n"
+    "القواعد:\n"
+    "1. احفظ المعنى والأسماء والأرقام كما هي.\n"
+    "2. غيّر المفردات والتراكيب العامية فقط، ولا تعد صياغة الجمل الفصيحة.\n"
+    "3. أبقِ الكلمات الإنجليزية والمصطلحات الأجنبية كما هي دون ترجمة.\n"
+    "4. احذف حشو الكلام (مثل: يعني، اه، ايوه) إن لم يكن له معنى.\n"
+    "5. إذا لم تفهم كلمة، أبقِها كما هي ولا تخمّن.\n"
+    "6. لا تضف معلومات ولا شرحًا ولا مقدمة.\n"
+    f"7. أخرج النص الفصيح فقط داخل الوسم {MSA_OPEN}{MSA_CLOSE}."
+)
+
+# (dialect text, MSA text) pairs. Keep them short: each one costs context.
+DIALECT_EXAMPLES = {
+    "egyptian": [
+        ("أنا رايح الشغل بكرة الصبح", "أنا ذاهب إلى العمل غدًا صباحًا"),
+        ("مش عارف هو جه ليه اصلا", "لا أعرف لماذا جاء أصلًا"),
+    ],
+    "gulf": [
+        ("أبغى أروح السوق الحين، تبي تجي معي؟",
+         "أريد أن أذهب إلى السوق الآن، هل تريد أن تأتي معي؟"),
+        ("وايد تعبان اليوم وما قدرت أخلص الشغل",
+         "أنا متعب جدًا اليوم ولم أستطع أن أنهي العمل"),
+    ],
+    "levantine": [
+        ("هلق مش فاضي، بدي خلص الشغل وبعدين منحكي",
+         "لست متفرغًا الآن، أريد أن أنهي العمل ثم نتحدث"),
+        ("شو رأيك نروح عالبحر بكرا؟", "ما رأيك أن نذهب إلى البحر غدًا؟"),
+    ],
+    "maghrebi": [
+        ("ما فهمتش شنو بغيتي تقول، واش ممكن تعاود ليا",
+         "لم أفهم ماذا تريد أن تقول، هل يمكنك أن تعيد عليّ؟"),
+        ("غادي نمشي للسوق دابا، بغيتي شي حاجة؟",
+         "سأذهب إلى السوق الآن، هل تريد شيئًا؟"),
+    ],
+    "iraqi": [
+        ("ما اكدر اجي باچر لان عندي شغلة مهمة",
+         "لا أستطيع أن آتي غدًا لأن لدي أمرًا مهمًا"),
+        ("هسه آني بالبيت، تعال إذا تريد", "أنا الآن في البيت، تعال إن أردت"),
+    ],
+}
+
+# Always included: shows that English words stay untouched.
+COMMON_EXAMPLES = [
+    ("لازم نعمل meeting النهارده عشان نخلص الموضوع ده",
+     "يجب أن نعقد meeting اليوم لننهي هذا الموضوع"),
+]
+
+DEFAULT_DIALECT = "mixed"
+
+
+def build_msa_system(dialect: Optional[str] = None) -> str:
+    """Build the MSA system prompt with few-shot examples for one dialect.
+
+    dialect: egyptian | gulf | levantine | maghrebi | iraqi | mixed.
+    "mixed" (the default) uses the first example of every dialect, which suits
+    a corpus with several dialects. A specific dialect uses all of that
+    dialect's examples, which is more accurate when the corpus is uniform.
+    Falls back to the GEMMA_DIALECT environment variable.
+    """
+    dialect = (dialect or os.environ.get("GEMMA_DIALECT", DEFAULT_DIALECT)).lower()
+    if dialect == "mixed":
+        pairs = [examples[0] for examples in DIALECT_EXAMPLES.values()]
+    elif dialect in DIALECT_EXAMPLES:
+        pairs = list(DIALECT_EXAMPLES[dialect])
+    else:
+        valid = ", ".join([*DIALECT_EXAMPLES, "mixed"])
+        raise ValueError(f"Unknown dialect {dialect!r}. Use one of: {valid}.")
+    pairs += COMMON_EXAMPLES
+    shots = "\n\n".join(
+        f"مثال:\n<نص>{src}</نص>\n{MSA_OPEN}{msa}{MSA_CLOSE}" for src, msa in pairs
+    )
+    return f"{MSA_RULES}\n\n{shots}"
+
+
+SUMMARY_SYSTEM = (
+    "أنت مساعد يلخّص تفريغًا صوتيًا قد يحتوي على لهجة عامية وأخطاء تعرّف آلي.\n"
+    "اكتب ملخصًا بالعربية الفصحى في ٣ إلى ٥ نقاط، كل نقطة تبدأ بـ «- » وتحمل فكرة واحدة.\n"
+    "التزم بما ورد في النص فقط، ولا تستنتج، ولا تذكر أرقام المقاطع، "
+    "وتجاهل الكلمات غير المفهومة.\n"
+    "أخرج النقاط فقط دون مقدمة."
+)
+
+MERGE_SYSTEM = (
+    "فيما يلي ملخصات جزئية لأجزاء متتالية من نفس التسجيل.\n"
+    "ادمجها في ملخص واحد من ٣ إلى ٦ نقاط، كل نقطة تبدأ بـ «- »، وأزل التكرار، "
+    "وحافظ على الترتيب الزمني، ولا تضف معلومات جديدة. أخرج النقاط فقط."
+)
 
 
 def _ollama_url() -> str:
@@ -55,13 +155,18 @@ def unload_model(model=None) -> None:
     return None
 
 
-def _generate(processor, model, prompt: str, max_new_tokens: int) -> str:
+def _num_ctx() -> int:
     try:
         num_ctx = int(os.environ.get("GEMMA_OLLAMA_NUM_CTX", DEFAULT_NUM_CTX))
     except ValueError as exc:
         raise ValueError("GEMMA_OLLAMA_NUM_CTX must be a positive integer.") from exc
     if num_ctx < 512:
         raise ValueError("GEMMA_OLLAMA_NUM_CTX must be at least 512.")
+    return num_ctx
+
+
+def _generate(processor, model, prompt: str, max_new_tokens: int) -> str:
+    num_ctx = _num_ctx()
     result = _request_json(
         f"{_ollama_url()}/api/generate",
         {
@@ -72,6 +177,7 @@ def _generate(processor, model, prompt: str, max_new_tokens: int) -> str:
             "keep_alive": "5m",
             "options": {
                 "temperature": 0,
+                "repeat_penalty": 1.1,
                 "num_predict": max_new_tokens,
                 "num_ctx": num_ctx,
                 "num_batch": 128,
@@ -91,46 +197,110 @@ def _generate(processor, model, prompt: str, max_new_tokens: int) -> str:
             "Gemma returned an empty result, so nothing was saved." + detail +
             " Update Ollama if the think=false option is unsupported, then retry."
         )
+
+    # Ollama truncates an over-long prompt silently (dropping the beginning),
+    # so surface it instead of saving a result built from partial input.
+    prompt_tokens = result.get("prompt_eval_count")
+    if isinstance(prompt_tokens, int) and prompt_tokens >= num_ctx - 8:
+        logger.warning(
+            "Prompt used %d of %d context tokens; the input was probably truncated. "
+            "Raise GEMMA_OLLAMA_NUM_CTX or use smaller chunks.",
+            prompt_tokens,
+            num_ctx,
+        )
+    if result.get("done_reason") == "length":
+        logger.warning(
+            "Output hit the %d-token limit and may be cut off.", max_new_tokens
+        )
     return response
 
 
-def rewrite_to_msa(processor, model, text: str) -> str:
-    prompt = (
-        "حوّل النص العربي المنطوق باللهجة إلى العربية الفصحى الحديثة مع الحفاظ "
-        "على المعنى والأسماء والأرقام. صحّح الصياغة فقط؛ لا تضف معلومات ولا "
-        "تشرح. إذا كان النص إنجليزيًا أو مختلطًا، فأبقِه كما هو مع ترجمة "
-        "المعنى العربي فقط عند وضوحه. أعد النص المحوّل وحده.\n\n"
-        f"النص: {text}"
-    )
-    return _generate(processor, model, prompt, 256)
+def _extract_tagged(response: str, open_tag: str, close_tag: str) -> str:
+    """Return the text inside open_tag/close_tag, tolerating a missing tag."""
+    if open_tag in response:
+        response = response.split(open_tag, 1)[1]
+    return response.split(close_tag, 1)[0].strip()
+
+
+def rewrite_to_msa(processor, model, text: str, dialect: Optional[str] = None) -> str:
+    """Rewrite dialectal Arabic transcript text into Modern Standard Arabic."""
+    text = text.strip()
+    if not text:
+        return ""
+    # The prompt ends with the open tag so the model continues straight into
+    # the answer; the closing tag lets us cut off any trailing chatter.
+    prompt = f"{build_msa_system(dialect)}\n\n<نص>{text}</نص>\n{MSA_OPEN}"
+    max_new_tokens = min(1024, max(128, len(text) * 2))
+    response = _generate(processor, model, prompt, max_new_tokens)
+    return _extract_tagged(response, MSA_OPEN, MSA_CLOSE) or response.strip()
 
 
 def summarize_text(processor, model, text: str, max_new_tokens: int = 192) -> str:
-    prompt = (
-        "لخّص المقطع التالي بالعربية الفصحى الحديثة في نقاط موجزة. التزم "
-        "بالمعلومات الواردة فقط، ولا تستنتج معلومات غير مذكورة.\n\n"
-        f"النص: {text}"
-    )
+    """Summarize a block of transcript text into short MSA bullet points."""
+    prompt = f"{SUMMARY_SYSTEM}\n\nالنص:\n{text}\n\nالملخص:"
     return _generate(processor, model, prompt, max_new_tokens)
+
+
+def merge_summaries(processor, model, summaries: List[str], max_new_tokens: int = 256) -> str:
+    """Merge partial summaries of consecutive parts into one summary."""
+    joined = "\n\n".join(
+        f"الجزء {index}:\n{summary}" for index, summary in enumerate(summaries, start=1)
+    )
+    prompt = f"{MERGE_SYSTEM}\n\n{joined}\n\nالملخص النهائي:"
+    return _generate(processor, model, prompt, max_new_tokens)
+
+
+def _group_by_chars(items: List[str], limit: int, min_items: int = 1) -> List[List[str]]:
+    """Group consecutive strings so each group stays under `limit` characters.
+
+    A single oversized item still gets its own group. `min_items` guarantees
+    progress when merging (each group must hold at least that many items).
+    """
+    groups: List[List[str]] = []
+    current: List[str] = []
+    size = 0
+    for item in items:
+        if current and size + len(item) > limit and len(current) >= min_items:
+            groups.append(current)
+            current, size = [], 0
+        current.append(item)
+        size += len(item)
+    if current:
+        groups.append(current)
+    return groups
 
 
 def summarize_transcripts(
     transcripts: List[Dict[str, str]], processor, model
 ) -> str:
-    """Summarize selected transcripts in bounded-size chunks."""
-    partial_summaries = []
-    for start in range(0, len(transcripts), CHUNK_SIZE):
-        chunk = transcripts[start:start + CHUNK_SIZE]
-        text = "\n".join(
-            f"{item['segment_id']}: {item['text']}" for item in chunk
-        )
-        partial_summaries.append(summarize_text(processor, model, text))
-    while len(partial_summaries) > 1:
+    """Summarize selected transcripts in bounded-size chunks (map-reduce)."""
+    texts = [
+        str(item.get("text", "")).strip()
+        for item in transcripts
+        if str(item.get("text", "")).strip()
+    ]
+    if not texts:
+        return ""
+
+    # Map: segment IDs are left out so they can't leak into the summary.
+    partial_summaries = [
+        summarize_text(processor, model, "\n".join(group))
+        for group in _group_by_chars(texts, CHUNK_CHARS)
+    ]
+
+    # Reduce: merge with a dedicated prompt until one summary remains.
+    for _ in range(MAX_MERGE_PASSES):
+        if len(partial_summaries) <= 1:
+            break
         partial_summaries = [
-            summarize_text(processor, model, "\n".join(partial_summaries[start:start + 4]))
-            for start in range(0, len(partial_summaries), 4)
+            merge_summaries(processor, model, group)
+            for group in _group_by_chars(partial_summaries, MERGE_CHARS, min_items=2)
         ]
-    return partial_summaries[0] if partial_summaries else ""
+    if len(partial_summaries) > 1:
+        # Safety net: should not happen, but never return a partial result silently.
+        logger.warning("Merge pass limit reached; joining remaining summaries.")
+        return "\n".join(partial_summaries)
+    return partial_summaries[0]
 
 
 def summarize_reviewed_transcripts(

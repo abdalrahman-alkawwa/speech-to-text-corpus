@@ -10,6 +10,7 @@ import hashlib
 import math
 import re
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -205,21 +206,23 @@ def _rebuild_vote_draft(text_key, resolution_key, vote_slots):
     proposed_words = []
     for index, slot in enumerate(vote_slots):
         if slot.get("resolved"):
-            token = slot.get("consensus_token") or ""
+            token = slot.get("consensus_raw_token") or slot.get("consensus_token") or ""
         elif index in resolutions:
             token = resolutions[index].get("text", "")
         else:
             # Keep the proposal readable while unresolved words still show a
             # model's leading choice. The word remains visibly marked as a
             # conflict in the proposal above.
-            token = slot.get("leading_token") or ""
+            token = slot.get("leading_raw_token") or slot.get("leading_token") or ""
         proposed_words.extend(str(token).split())
     st.session_state[text_key] = " ".join(proposed_words)
 
 
 def _apply_vote_choice(text_key, resolution_key, slot_index, token, vote_slots):
     resolutions = st.session_state.setdefault(resolution_key, {})
-    resolutions[slot_index] = {"text": token or ""}
+    slot = vote_slots[slot_index]
+    raw_token = (slot.get("alternative_raw_tokens") or {}).get(token, token)
+    resolutions[slot_index] = {"text": raw_token or ""}
     st.session_state[f"word_resolution_error_{resolution_key}"] = ""
     _rebuild_vote_draft(text_key, resolution_key, vote_slots)
 
@@ -269,31 +272,36 @@ def _vote_proposal_controls(slots, segment_id, text_key, enabled=True):
                 if slot.get("resolved"):
                     shown = token if token is not None else "〔omitted〕"
                     color = "#8ee0d1" if token is not None else "#8692a5"
-                    column.markdown(
-                        f"<div dir='rtl' style='text-align:center;color:{color};"
-                        f"padding:.45rem .15rem'>{html.escape(str(shown))}</div>",
-                        unsafe_allow_html=True,
-                    )
+                    with column.container(key=f"consensus_word_{segment_id}_{slot_index}"):
+                        st.markdown(
+                            f"<div data-consensus-slot='{slot_index}' dir='rtl' "
+                            f"style='text-align:center;color:{color};padding:.45rem .15rem'>"
+                            f"{html.escape(str(shown))}</div>",
+                            unsafe_allow_html=True,
+                        )
                     continue
 
                 alternatives = slot.get("alternatives", [])
+                raw_alternatives = slot.get("alternative_raw_tokens") or {}
                 alternative_tokens = [
-                    str(item.get("token") or "∅") for item in alternatives
+                    str(raw_alternatives.get(item.get("token"), item.get("token")) or "∅")
+                    for item in alternatives
                 ]
                 button_label = "〔" + " / ".join(alternative_tokens) + "〕"
                 votes_help = " · ".join(
                     f"{model}: {value or '∅'}"
                     for model, value in (slot.get("model_tokens") or {}).items()
                 )
-                if column.button(
-                    button_label,
-                    key=f"select_conflict_{segment_id}_{slot_index}",
-                    type="primary" if st.session_state.get(selected_slot_key) == slot_index else "secondary",
-                    use_container_width=True,
-                    disabled=not enabled,
-                    help=votes_help or "Click to resolve this word.",
-                ):
-                    st.session_state[selected_slot_key] = slot_index
+                with column.container(key=f"consensus_word_{segment_id}_{slot_index}"):
+                    if st.button(
+                        button_label,
+                        key=f"select_conflict_{segment_id}_{slot_index}",
+                        type="primary" if st.session_state.get(selected_slot_key) == slot_index else "secondary",
+                        use_container_width=True,
+                        disabled=not enabled,
+                        help=votes_help or "Click to resolve this word.",
+                    ):
+                        st.session_state[selected_slot_key] = slot_index
 
     unresolved_slots = [
         (index, slot) for index, slot in enumerate(slots)
@@ -318,8 +326,9 @@ def _vote_proposal_controls(slots, segment_id, text_key, enabled=True):
     alternative_map = {}
     for alternative in selected_slot.get("alternatives", []):
         token = alternative.get("token")
+        raw_token = (selected_slot.get("alternative_raw_tokens") or {}).get(token, token)
         label = (
-            f"Use ‘{token}’ ({alternative.get('votes', 0)} vote(s))"
+            f"Use ‘{raw_token}’ ({alternative.get('votes', 0)} vote(s))"
             if token else f"Omit this word ({alternative.get('votes', 0)} vote(s))"
         )
         alternative_map[label] = token
@@ -329,6 +338,7 @@ def _vote_proposal_controls(slots, segment_id, text_key, enabled=True):
     if (
         choice_key in st.session_state
         and selected_slot_index not in st.session_state[resolution_key]
+        and st.session_state.get(choice_key) != "Type a corrected word"
     ):
         # Older app sessions may have initialized this widget to the first
         # alternative. Reset uncommitted choices so selecting that option now
@@ -366,6 +376,30 @@ def _vote_proposal_controls(slots, segment_id, text_key, enabled=True):
     )
 
 
+@st.fragment
+def _render_vote_and_final_transcript(
+    slots, segment_id, text_key, enabled, review_route, vote_status,
+    has_timing_matches=False,
+):
+    """Keep word-choice reruns local so the audio player continues playing."""
+    st.markdown("**Equal-weight consensus proposal · normalized words**")
+    _vote_proposal_controls(slots, segment_id, text_key, enabled=enabled)
+    if has_timing_matches:
+        st.caption(
+            "The word currently heard is highlighted here when its Whisper timing "
+            "matches Model A's aligned word. Unmatched words remain unmarked."
+        )
+    st.text_area(
+        "Final transcript" if review_route == "Transcript issues" else "Final transcript (read-only in quality route)",
+        key=text_key,
+        height=150,
+        disabled=review_route != "Transcript issues",
+    )
+    if review_route == "Transcript issues" and vote_status != "accepted":
+        st.caption(
+            "This draft contains only words with a strict majority of successful model outputs. "
+            "Fill in unresolved words from the audio or choose a complete model transcript before saving."
+        )
 def _vote_table_rows(slots):
     rows = []
     for index, slot in enumerate(slots or [], start=1):
@@ -405,8 +439,69 @@ def _audio_bytes(path: Path, start: float = None, end: float = None):
     return buffer.getvalue()
 
 
-def _audio_player(payload: bytes, playback_rate: float):
-    """Render an accessible audio player with a playback-speed selector."""
+def _consensus_slot_times(whisper_words, vote_slots, segment_id, clip_start_sec=0.0):
+    """Map exact Whisper/Model-A token matches to relative consensus slot times."""
+    if not whisper_words or not vote_slots:
+        return []
+
+    from src.normalizer import normalize_with_flags
+
+    timed_tokens = []
+    for word in whisper_words:
+        text = str(word.get("text") or "")
+        normalized, _ = normalize_with_flags(text, language="ar")
+        if not normalized:
+            continue
+        try:
+            start = float(word["start_sec"]) - float(clip_start_sec)
+            end = float(word["end_sec"]) - float(clip_start_sec)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        timed_tokens.extend((token, start, end) for token in normalized.split())
+
+    comparison_tokens = []
+    token_slots = []
+    for slot_index, slot in enumerate(vote_slots):
+        model_a_token = (slot.get("model_tokens") or {}).get("A")
+        if model_a_token is None and slot.get("resolved"):
+            model_a_token = slot.get("consensus_token")
+        if model_a_token is None:
+            comparison_tokens.append(f"__unmatched_slot_{slot_index}__")
+            token_slots.append(slot_index)
+            continue
+        for token in str(model_a_token).split():
+            comparison_tokens.append(token)
+            token_slots.append(slot_index)
+
+    matcher = SequenceMatcher(
+        None,
+        [token for token, _, _ in timed_tokens],
+        comparison_tokens,
+        autojunk=False,
+    )
+    intervals = {}
+    for source_start, target_start, size in matcher.get_matching_blocks():
+        for offset in range(size):
+            slot_index = token_slots[target_start + offset]
+            _, start, end = timed_tokens[source_start + offset]
+            bounds = intervals.setdefault(slot_index, [start, end])
+            bounds[0] = min(bounds[0], start)
+            bounds[1] = max(bounds[1], end)
+
+    return [
+        {
+            "key": f"consensus_word_{segment_id}_{slot_index}",
+            "start": round(bounds[0], 3),
+            "end": round(bounds[1], 3),
+        }
+        for slot_index, bounds in sorted(intervals.items())
+    ]
+
+
+def _audio_player(payload: bytes, playback_rate: float, consensus_slot_times=None):
+    """Render an accessible player that can mark consensus words without rerunning Streamlit."""
     encoded = base64.b64encode(payload).decode("ascii")
     rates = (0.75, 1.0, 1.25, 1.5, 2.0)
     selected_rate = playback_rate if playback_rate in rates else 1.0
@@ -415,6 +510,7 @@ def _audio_player(payload: bytes, playback_rate: float):
         f'{rate:g}×</option>'
         for rate in rates
     )
+    slot_times_json = json.dumps(consensus_slot_times or [])
     components.html(
         f"""<div style="font:14px system-ui;color:#edf1f7;background:#171c27;
                     border:1px solid #354154;border-radius:10px;padding:8px">
@@ -431,8 +527,40 @@ def _audio_player(payload: bytes, playback_rate: float):
         <script>
           const player = document.getElementById("clip-audio");
           const speed = document.getElementById("speed");
+          const consensusSlotTimes = {slot_times_json};
           player.playbackRate = Number(speed.value);
           speed.addEventListener("change", () => player.playbackRate = Number(speed.value));
+          const updateConsensusHighlight = () => {{
+            if (!consensusSlotTimes.length) return;
+            try {{
+              const parentDocument = window.parent.document;
+              let style = parentDocument.getElementById("consensus-audio-highlight-style");
+              if (!style) {{
+                style = parentDocument.createElement("style");
+                style.id = "consensus-audio-highlight-style";
+                style.textContent = `
+                  .audio-current-consensus-word {{ background:#e9b949!important;color:#171c27!important;font-weight:700!important;border-radius:4px!important; }}
+                  .audio-current-consensus-slot button {{ outline:3px solid #e9b949!important; outline-offset:1px!important; }}
+                `;
+                parentDocument.head.appendChild(style);
+              }}
+              const current = player.currentTime;
+              for (const item of consensusSlotTimes) {{
+                const wrapper = parentDocument.querySelector(
+                  `[class~="st-key-${{item.key}}"]`
+                );
+                if (!wrapper) continue;
+                const active = current >= item.start && current <= item.end;
+                const word = wrapper.querySelector("[data-consensus-slot]");
+                if (word) word.classList.toggle("audio-current-consensus-word", active);
+                wrapper.classList.toggle("audio-current-consensus-slot", active && !word);
+              }}
+            }} catch (_) {{ /* Keep playback working if the parent DOM is unavailable. */ }}
+          }};
+          player.addEventListener("timeupdate", updateConsensusHighlight);
+          player.addEventListener("seeked", updateConsensusHighlight);
+          player.addEventListener("play", updateConsensusHighlight);
+          player.addEventListener("pause", updateConsensusHighlight);
           player.tabIndex = 0;
           player.addEventListener("keydown", event => {{
             if (event.code === "Space") {{
@@ -751,16 +879,6 @@ def _render_pipeline():
                     ),
                 )
                 st.caption(f"Jais-ASR setup: {jais_status}")
-                run_diarization = st.checkbox(
-                    "Identify speakers and transcribe each speaker turn",
-                    value=False,
-                    help=(
-                        "Runs pyannote on the full recording, then faster-whisper on each "
-                        "speaker turn. Install requirements-diarization.txt in its optional "
-                        "environment, set DIARIZATION_PYTHON to that environment's python.exe, "
-                        "and set HF_TOKEN after accepting the model conditions."
-                    ),
-                )
                 limit = None
                 if choice == "Transcribe the first N segments":
                     limit = st.number_input(
@@ -857,7 +975,6 @@ def _render_pipeline():
                     run_gemma_asr=run_gemma_asr,
                     run_gemini_asr=run_gemini_asr,
                     run_jais_asr=run_jais_asr,
-                    run_diarization=run_diarization,
                     segment_min_duration_sec=float(segment_min_duration_sec),
                     segment_max_duration_sec=float(segment_max_duration_sec),
                     progress_callback=show_pipeline_progress,
@@ -1005,8 +1122,8 @@ def _render_review():
     videos = _videos()
     st.title("Review transcripts and segments")
     st.caption(
-        "Listen to the audio, compare model outputs, review speaker turns, edit the final "
-        "annotation, and save each decision to the per-video CSV."
+        "Listen to the audio, compare model outputs, edit the final annotation, "
+        "and save each decision to the per-video CSV."
     )
     if not videos:
         st.info("No transcript records yet. Run the pipeline first.")
@@ -1195,6 +1312,13 @@ def _render_review():
         decision = decisions.get(sid)
         st.session_state[text_key] = rs.starting_text(clip, decision)
 
+    vote_slots = clip.get("vote_word_slots") or []
+    consensus_slot_times = _consensus_slot_times(
+        clip.get("whisper_word_timestamps"),
+        vote_slots,
+        sid,
+        clip_start_sec=st.session_state[start_key],
+    )
     audio_source = _source_wav(video_id)
     if audio_source:
         source_duration = sf.info(str(audio_source)).duration
@@ -1206,7 +1330,13 @@ def _render_review():
         if st.session_state[end_key] > st.session_state[start_key]:
             payload = _audio_bytes(audio_source, st.session_state[start_key], st.session_state[end_key])
             if payload:
-                _audio_player(payload, 1.0)
+                _audio_player(
+                    payload,
+                    1.0,
+                    consensus_slot_times=(
+                        consensus_slot_times if review_route == "Transcript issues" else None
+                    ),
+                )
             context_start = max(0.0, st.session_state[start_key] - 2.0)
             context_end = st.session_state[end_key] + 2.0
             context = _audio_bytes(audio_source, context_start, context_end)
@@ -1216,7 +1346,13 @@ def _render_review():
     else:
         audio_path = Path(clip["audio_abspath"]) if clip.get("audio_abspath") else None
         if audio_path and audio_path.is_file():
-            _audio_player(audio_path.read_bytes(), 1.0)
+            _audio_player(
+                audio_path.read_bytes(),
+                1.0,
+                consensus_slot_times=(
+                    consensus_slot_times if review_route == "Transcript issues" else None
+                ),
+            )
         else:
             st.warning("Audio file is unavailable for this segment.")
 
@@ -1395,15 +1531,20 @@ def _render_review():
                 unsafe_allow_html=True,
             )
     with transcripts:
-        vote_slots = clip.get("vote_word_slots") or []
-        st.markdown("**Equal-weight consensus proposal · normalized words**")
-        _vote_proposal_controls(
-            vote_slots, sid, text_key,
-            enabled=review_route == "Transcript issues",
+        _render_vote_and_final_transcript(
+            vote_slots,
+            sid,
+            text_key,
+            review_route == "Transcript issues",
+            review_route,
+            vote_status,
+            has_timing_matches=bool(consensus_slot_times),
         )
         st.caption(
             "A word enters the transcript only with a strict majority of models "
             "that produced a transcript for this segment (for example, 2 of 3). "
+            "This vote preview uses normalized spelling; the final draft keeps the "
+            "majority raw spelling when available. "
             "Highlighted words are unresolved; click one to select a model's word "
             "or type a correction. Majority omissions appear as 〔omitted〕."
         )
@@ -1598,56 +1739,6 @@ def _render_review():
                      format_func=lambda value: value or "Choose clean/noisy",
                      disabled=review_route != "Audio quality checks")
         st.caption("Initial quality is clean at WADA SNR ≥20 dB; change it when listening shows otherwise.")
-    st.text_area(
-        "Final transcript" if review_route == "Transcript issues" else "Final transcript (read-only in quality route)",
-        key=text_key,
-        height=150,
-        disabled=review_route != "Transcript issues",
-    )
-    if review_route == "Transcript issues" and clip.get("vote_status") != "accepted":
-        st.caption(
-            "This draft contains only words with a strict majority of successful model outputs. "
-            "Fill in unresolved words from the audio or choose a complete model transcript before saving."
-        )
-    speaker_turns = clip.get("speaker_turns") or []
-    with st.expander(f"Speaker turns · {len(speaker_turns)} detected", expanded=bool(speaker_turns)):
-        if not speaker_turns:
-            st.info("No diarization turns are saved for this segment. Enable speaker diarization in pipeline settings to generate them.")
-        else:
-            st.caption("Edit the speaker ID or turn text, then save these corrections separately from the final clip transcript.")
-            edited_turns = []
-            for turn_index, turn in enumerate(speaker_turns):
-                turn_start = float(turn.get("start_sec", 0.0))
-                turn_end = float(turn.get("end_sec", turn_start))
-                st.markdown(
-                    f"**Turn {turn_index + 1} · {turn_start:.2f}–{turn_end:.2f}s**"
-                )
-                if turn.get("overlaps_other_speaker"):
-                    st.caption("Overlapping speaker detected · verify the turn text and speaker assignment.")
-                turn_cols = st.columns([1, 3])
-                speaker_id = turn_cols[0].text_input(
-                    "Speaker ID",
-                    value=str(turn.get("speaker_id") or "unknown"),
-                    key=f"speaker_id_{sid}_{turn_index}",
-                ).strip() or "unknown"
-                turn_text = turn_cols[1].text_area(
-                    "What they said",
-                    value=turn.get("text", ""),
-                    key=f"speaker_text_{sid}_{turn_index}",
-                    height=75,
-                )
-                edited_turns.append({**turn, "speaker_id": speaker_id, "text": turn_text})
-            if st.button(
-                "Save speaker-turn corrections",
-                key=f"save_speaker_turns_{sid}",
-                disabled=not reviewer or review_route != "Transcript issues",
-            ):
-                try:
-                    rs.save_speaker_turns(video_id, sid, edited_turns, reviewer, metadata_dir=META)
-                    st.session_state["review_notice"] = f"Speaker turns saved for {sid}."
-                    st.rerun()
-                except (ValueError, KeyError, OSError) as exc:
-                    st.error(str(exc))
     if clip.get("gemma_msa_text"):
         st.markdown(f"**Saved MSA suggestion:** {html.escape(clip['gemma_msa_text'])}")
 
@@ -2261,26 +2352,6 @@ def _render_segments():
                 unsafe_allow_html=True,
             )
 
-    speaker_turns = clip.get("speaker_turns") or []
-    st.markdown("#### Speaker turns")
-    if speaker_turns:
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "start (s)": turn.get("start_sec"),
-                    "end (s)": turn.get("end_sec"),
-                    "speaker": turn.get("speaker_id"),
-                    "what they said": turn.get("text") or "",
-                    "overlap": bool(turn.get("overlaps_other_speaker", False)),
-                }
-                for turn in speaker_turns
-            ]),
-            use_container_width=True,
-            hide_index=True,
-        )
-    else:
-        st.caption("No speaker turns saved for this segment. Enable speaker diarization when running the pipeline.")
-
     rows = [
         {
             "segment_id": item["segment_id"],
@@ -2303,31 +2374,223 @@ def _render_segments():
     ]
     with st.expander("All segments in this recording"):
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    speaker_rows = []
-    for item in browse_clips:
-        for turn in item.get("speaker_turns", []) or []:
-            speaker_rows.append({
-                "segment_id": item["segment_id"],
-                "start": turn.get("start_sec"),
-                "end": turn.get("end_sec"),
-                "speaker_id": turn.get("speaker_id"),
-                "text": turn.get("text"),
-                "overlaps_other_speaker": turn.get("overlaps_other_speaker", False),
-            })
-    if speaker_rows:
-        speaker_df = pd.DataFrame(speaker_rows)
-        with st.expander(f"Speaker turns in this recording · {len(speaker_rows)}"):
-            st.dataframe(speaker_df, use_container_width=True, hide_index=True)
-            st.download_button(
-                "Download speaker-turn CSV",
-                speaker_df.to_csv(index=False).encode("utf-8-sig"),
-                f"{video_id}_speaker_turns.csv",
-                "text/csv",
-                key=f"download_speaker_turns_{video_id}",
-            )
     csv_file = rs.csv_path(video_id, META)
     if csv_file.exists():
         st.download_button("Download CSV", csv_file.read_bytes(), csv_file.name, "text/csv")
+
+
+def _render_diarization():
+    st.title("Speaker diarization and turns")
+    st.caption(
+        "Detect speaker turns from the recording audio with pyannote, then choose an ASR "
+        "model to transcribe each turn. This runs independently of the main pipeline."
+    )
+    videos = _videos()
+    if not videos:
+        st.info("Run the pipeline first to create a recording and transcript segments.")
+        return
+
+    video_id = st.selectbox("Recording", videos, key="diarization_video")
+    audio_path = _source_wav(video_id)
+    manifest_path = META / f"{video_id}_segments.json"
+    transcripts_path = META / f"{video_id}_transcripts.json"
+    if not audio_path:
+        st.error("The processed recording audio could not be found.")
+        return
+    if not manifest_path.is_file() or not transcripts_path.is_file():
+        st.info("This recording has no segment/transcript manifest yet. Run the pipeline first.")
+        return
+
+    engine_labels = {
+        "whisper": "Whisper · faster-whisper (local)",
+        "cohere": "Cohere Transcribe Arabic (local)",
+        "gemma": "Gemma 4 audio ASR (local)",
+        "gemini": "Gemini audio ASR (API)",
+        "jais": "Jais-ASR (local server)",
+    }
+    engine = st.selectbox(
+        "ASR model for speaker turns", list(engine_labels),
+        format_func=lambda value: engine_labels[value],
+        key=f"diarization_engine_{video_id}",
+    )
+    engine_ready = True
+    language = st.selectbox(
+        "Transcription language", ["auto", "ar", "en"], index=0,
+        format_func={"auto": "Auto-detect", "ar": "Arabic", "en": "English"}.get,
+        key=f"diarization_language_{video_id}",
+    )
+    if engine == "gemini":
+        ready, note = asr_transcriber.gemini_setup_status()
+        engine_ready = ready
+        (st.success if ready else st.warning)(note)
+    elif engine == "jais":
+        ready, note = asr_transcriber.jais_asr_setup_status()
+        engine_ready = ready
+        (st.success if ready else st.warning)(note)
+    elif engine == "gemma":
+        st.caption("Gemma audio accepts turns up to 30 seconds; longer turns are saved with an error and skipped.")
+    elif engine == "cohere":
+        st.caption("Cohere is loaded once for the selected run. For mixed-language audio, choose Arabic or English explicitly.")
+
+    speaker_cols = st.columns(3)
+    min_speakers = speaker_cols[0].number_input(
+        "Minimum speakers (0 = automatic)", min_value=0, max_value=30, value=0,
+        key=f"diarization_min_speakers_{video_id}",
+    )
+    max_speakers = speaker_cols[1].number_input(
+        "Maximum speakers (0 = automatic)", min_value=0, max_value=30, value=0,
+        key=f"diarization_max_speakers_{video_id}",
+    )
+    device = speaker_cols[2].selectbox(
+        "Diarization device", ["auto", "cuda", "cpu"],
+        format_func={"auto": "Automatic", "cuda": "GPU", "cpu": "CPU"}.get,
+        key=f"diarization_device_{video_id}",
+    )
+    if min_speakers and max_speakers and min_speakers > max_speakers:
+        st.error("Minimum speaker count cannot exceed maximum speaker count.")
+    else:
+        if st.button(
+            "Run diarization and transcribe turns", type="primary",
+            key=f"run_diarization_{video_id}", disabled=not engine_ready,
+        ):
+            try:
+                from src import diarizer
+
+                with st.status("Running speaker diarization and turn transcription…", expanded=True) as status:
+                    status.write("Detecting speaker turns across the recording with pyannote…")
+                    result = diarizer.diarize_recording(
+                        audio_path,
+                        min_speakers=int(min_speakers) or None,
+                        max_speakers=int(max_speakers) or None,
+                        device=device,
+                    )
+                    diarizer.save_diarization(video_id, result, metadata_dir=META)
+                    source_segments = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    mapped = diarizer.map_turns_to_segments(result.get("turns", []), source_segments)
+
+                    def persist_turns(mapped_segments):
+                        manifest_path.write_text(
+                            json.dumps(mapped_segments, ensure_ascii=False, indent=2), encoding="utf-8"
+                        )
+                        current_records = asr_transcriber.load_records(transcripts_path)
+                        current_turns = {
+                            item["segment_id"]: item.get("speaker_turns", [])
+                            for item in mapped_segments
+                        }
+                        for current_record in current_records:
+                            if current_record.get("segment_id") in current_turns:
+                                current_record["speaker_turns"] = current_turns[current_record["segment_id"]]
+                                current_record["speaker_turn_asr_engine"] = engine
+                        asr_transcriber.save_records(transcripts_path, current_records)
+                        rs.ensure_csv(video_id, META)
+                        rs.save_generated_speaker_turns(video_id, current_turns, META)
+                        return current_turns
+
+                    # Keep the speaker boundaries available even if a selected ASR
+                    # engine fails while loading or responding.
+                    turns_by_id = persist_turns(mapped)
+
+                    def show_turn_progress(index, total, segment_id, turn):
+                        error = turn.get("transcription_error")
+                        suffix = f" · skipped: {error}" if error else ""
+                        status.write(f"Transcribing speaker turn {index}/{total} · {segment_id}{suffix}")
+
+                    status.write(f"Transcribing speaker turns with {engine_labels[engine]}…")
+                    mapped = diarizer.transcribe_turns_with_engine(
+                        audio_path, mapped, engine=engine, language=language,
+                        progress_callback=show_turn_progress,
+                    )
+                    turns_by_id = persist_turns(mapped)
+                    errors = sum(
+                        bool(turn.get("transcription_error"))
+                        for item in mapped for turn in item.get("speaker_turns", [])
+                    )
+                    status.update(label="Diarization and turn transcription complete", state="complete", expanded=False)
+                st.success(
+                    f"Found {len(result.get('speakers', []))} speakers and "
+                    f"{len(result.get('turns', []))} turns."
+                    + (f" {errors} turns could not be transcribed; their error is shown below." if errors else "")
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Diarization or turn transcription failed: {exc}")
+
+    try:
+        clips = rs.load_clips(video_id, META, PROJECT_ROOT, include_unreviewed=True)
+    except (OSError, ValueError, KeyError) as exc:
+        st.error(str(exc))
+        return
+    clips_with_turns = [clip for clip in clips if clip.get("speaker_turns")]
+    st.divider()
+    st.subheader("Review speaker turns")
+    if not clips_with_turns:
+        st.info("No speaker turns saved yet. Run diarization above to generate them.")
+        return
+
+    clips_by_id = {clip["segment_id"]: clip for clip in clips_with_turns}
+    turn_segment_id = st.selectbox(
+        "Segment", list(clips_by_id),
+        format_func=lambda sid: (
+            f"{sid} · {float(clips_by_id[sid].get('start_sec') or 0):.2f}s"
+        ),
+        key=f"diarization_review_segment_{video_id}",
+    )
+    clip = clips_by_id[turn_segment_id]
+    clip_start = float(clip.get("start_sec") or 0.0)
+    clip_end = float(clip.get("end_sec") or clip_start)
+    st.markdown(f"**{turn_segment_id} · {clip_start:.2f}–{clip_end:.2f}s**")
+    segment_audio = _audio_bytes(audio_path, clip_start, clip_end)
+    if segment_audio:
+        _audio_player(segment_audio, 1.0)
+    st.caption(f"Selected ASR: {clip.get('speaker_turn_asr_engine') or 'legacy Whisper turn transcription'}")
+
+    edited_turns = []
+    for turn_index, turn in enumerate(clip.get("speaker_turns", [])):
+        turn_start = float(turn.get("start_sec", 0.0))
+        turn_end = float(turn.get("end_sec", turn_start))
+        st.markdown(f"**Turn {turn_index + 1} · {turn_start:.2f}–{turn_end:.2f}s**")
+        if turn.get("overlaps_other_speaker"):
+            st.caption("Overlapping speech detected · verify the speaker and transcript.")
+        if turn.get("transcription_error"):
+            st.warning(str(turn["transcription_error"]))
+        cols = st.columns([1, 3])
+        speaker_id = cols[0].text_input(
+            "Speaker ID", value=str(turn.get("speaker_id") or "unknown"),
+            key=f"diarization_speaker_{turn_segment_id}_{turn_index}",
+        ).strip() or "unknown"
+        text = cols[1].text_area(
+            "What they said", value=turn.get("text", ""), height=75,
+            key=f"diarization_text_{turn_segment_id}_{turn_index}",
+        )
+        edited_turns.append({**turn, "speaker_id": speaker_id, "text": text})
+    reviewer = st.text_input("Reviewer name", key=f"diarization_reviewer_{video_id}")
+    if st.button("Save turn corrections", key=f"diarization_save_turns_{turn_segment_id}", disabled=not reviewer.strip()):
+        try:
+            rs.save_speaker_turns(video_id, turn_segment_id, edited_turns, reviewer, metadata_dir=META)
+            st.success(f"Speaker-turn corrections saved for {turn_segment_id}.")
+            st.rerun()
+        except (ValueError, KeyError, OSError) as exc:
+            st.error(str(exc))
+
+    turn_rows = [
+        {
+            "segment_id": item["segment_id"],
+            "start": turn.get("start_sec"),
+            "end": turn.get("end_sec"),
+            "speaker_id": turn.get("speaker_id"),
+            "text": turn.get("text"),
+            "engine": turn.get("transcription_engine"),
+            "overlap": turn.get("overlaps_other_speaker", False),
+        }
+        for item in clips_with_turns for turn in item.get("speaker_turns", [])
+    ]
+    turns_df = pd.DataFrame(turn_rows)
+    st.markdown(f"#### All speaker turns · {len(turns_df)}")
+    st.dataframe(turns_df, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download speaker-turn CSV", turns_df.to_csv(index=False).encode("utf-8-sig"),
+        f"{video_id}_speaker_turns.csv", "text/csv", key=f"diarization_download_turns_{video_id}",
+    )
 
 
 def _render_analysis():
@@ -2507,7 +2770,7 @@ with st.sidebar:
     st.caption("WORKSPACE NAVIGATION")
     page = st.radio(
         "Workspace",
-        ["Run pipeline", "Review and export", "Browse segments", "Gemma tools", "Audio analysis"],
+        ["Run pipeline", "Review and export", "Browse segments", "Speaker diarization", "Gemma tools", "Audio analysis"],
         key="workspace_page",
         label_visibility="collapsed",
     )
@@ -2527,6 +2790,8 @@ elif page == "Review and export":
     _render_review()
 elif page == "Browse segments":
     _render_segments()
+elif page == "Speaker diarization":
+    _render_diarization()
 elif page == "Gemma tools":
     _render_gemma_tools()
 else:

@@ -168,6 +168,126 @@ def transcribe_turn_text(
     return updated_segments
 
 
+def transcribe_turns_with_engine(
+    audio_path: Path,
+    segments: Sequence[Dict[str, Any]],
+    engine: str,
+    language: str = "auto",
+    padding_sec: float = 0.12,
+    progress_callback=None,
+) -> List[Dict[str, Any]]:
+    """Transcribe diarized turns with the selected project ASR engine."""
+    from src import transcriber
+
+    engine = engine.lower().strip()
+    supported = {"whisper", "cohere", "gemma", "gemini", "jais"}
+    if engine not in supported:
+        raise ValueError(f"Unknown turn transcription engine: {engine}")
+
+    whisper_model = cohere_processor = cohere_model = gemini_client = None
+    try:
+        if engine == "whisper":
+            whisper_model = transcriber.load_whisper()
+        elif engine == "cohere":
+            cohere_processor, cohere_model = transcriber.load_cohere()
+        elif engine == "gemini":
+            ready, message = transcriber.gemini_setup_status()
+            if not ready:
+                raise RuntimeError(message)
+            gemini_client = transcriber._new_gemini_client(os.getenv("GEMINI_API_KEY", "").strip())
+
+        audio_path = Path(audio_path)
+        audio, sample_rate = sf.read(str(audio_path), dtype="float32")
+        if audio.ndim > 1:
+            audio = np.mean(audio, axis=1)
+        if sample_rate != 16000:
+            from math import gcd
+            from scipy.signal import resample_poly
+            divisor = gcd(int(sample_rate), 16000)
+            audio = resample_poly(audio, 16000 // divisor, int(sample_rate) // divisor).astype(np.float32)
+            sample_rate = 16000
+
+        updated_segments = []
+        turn_total = sum(len(segment.get("speaker_turns", [])) for segment in segments)
+        turn_number = 0
+        with tempfile.TemporaryDirectory(prefix="speaker_turns_asr_") as temp_dir:
+            temp_dir = Path(temp_dir)
+            for source_segment in segments:
+                segment = dict(source_segment)
+                segment_start = float(segment.get("start_sec", 0.0))
+                segment_end = float(segment.get("end_sec", segment_start))
+                updated_turns = []
+                for turn_index, source_turn in enumerate(segment.get("speaker_turns", []), start=1):
+                    turn_number += 1
+                    turn = dict(source_turn)
+                    start = max(segment_start, float(turn["start_sec"]) - padding_sec)
+                    end = min(segment_end, float(turn["end_sec"]) + padding_sec)
+                    try:
+                        if end - start < 0.18:
+                            raise ValueError("Speaker turn is too short to transcribe.")
+                        crop = audio[int(start * sample_rate):int(end * sample_rate)]
+                        if crop.size == 0:
+                            raise ValueError("Speaker turn audio is empty.")
+                        crop_path = temp_dir / f"{segment.get('segment_id', 'segment')}_{turn_index:03d}.wav"
+                        sf.write(str(crop_path), crop, sample_rate, subtype="PCM_16")
+                        if engine == "whisper":
+                            result = transcriber.transcribe_whisper(whisper_model, crop_path, language=language)
+                            text = result.get("asr_a_text", "")
+                            detected_language = result.get("asr_a_language")
+                            engine_tag = transcriber.WHISPER_ENGINE_TAG
+                        elif engine == "cohere":
+                            cohere_language = language if language in transcriber.SUPPORTED_COHERE_LANGUAGES else "ar"
+                            result = transcriber.transcribe_cohere(
+                                cohere_processor, cohere_model, crop_path,
+                                language=cohere_language, language_mode=language,
+                            )
+                            text = result.get("asr_b_text", "")
+                            detected_language = result.get("asr_b_language")
+                            engine_tag = transcriber.COHERE_ENGINE_TAG
+                        elif engine == "gemma":
+                            result = transcriber.transcribe_gemma4(crop_path, language=language)
+                            text = result.get("asr_c_text", "")
+                            detected_language = result.get("asr_c_language")
+                            engine_tag = transcriber.GEMMA_ENGINE_TAG
+                        elif engine == "gemini":
+                            result = transcriber.transcribe_gemini_api(
+                                crop_path, client=gemini_client, language=language,
+                            )
+                            text = result.get("asr_d_text", "")
+                            detected_language = result.get("asr_d_language")
+                            engine_tag = transcriber.GEMINI_ENGINE_TAG
+                        else:
+                            jais_language = "EG" if language in ("auto", "ar") else language
+                            result = transcriber.transcribe_jais_asr_api(crop_path, language=jais_language)
+                            text = result.get("asr_f_text", "")
+                            detected_language = result.get("asr_f_language")
+                            engine_tag = transcriber.JAIS_ASR_ENGINE_TAG
+                        turn["text"] = text or ""
+                        turn["transcription_engine"] = engine_tag
+                        turn["transcription_language"] = detected_language or language
+                        turn.pop("transcription_error", None)
+                    except Exception as exc:
+                        turn["text"] = ""
+                        turn["transcription_engine"] = engine
+                        turn["transcription_language"] = language
+                        turn["transcription_error"] = str(exc)
+                    updated_turns.append(turn)
+                    if progress_callback:
+                        progress_callback(turn_number, turn_total, segment.get("segment_id"), turn)
+                segment["speaker_turns"] = updated_turns
+                segment["speaker_turn_asr_engine"] = engine
+                updated_segments.append(segment)
+        return updated_segments
+    finally:
+        if whisper_model is not None:
+            del whisper_model
+            transcriber.unload_model()
+        if cohere_model is not None:
+            del cohere_model
+            del cohere_processor
+            transcriber.unload_model()
+
+
 def save_diarization(video_id: str, result: Dict[str, Any], metadata_dir: Path = METADATA_DIR) -> Path:
     """Write full-recording diarization metadata atomically."""
     metadata_dir = Path(metadata_dir)

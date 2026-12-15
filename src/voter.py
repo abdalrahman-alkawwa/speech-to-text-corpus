@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.normalizer import normalize_with_flags
 
 METADATA_DIR = PROJECT_ROOT / "metadata"
-VOTE_VERSION = "equal_weight_strict_majority_v4_number_eight_variants"
+VOTE_VERSION = "equal_weight_strict_majority_v6_spacing_merge_split"
 MIN_MODELS_FOR_ACCEPTANCE = 2
 MODEL_FIELDS = tuple(
     (letter.upper(), f"asr_{letter}_text", f"asr_{letter}_language", f"asr_{letter}_engine")
@@ -113,6 +113,63 @@ def _align_pair(reference: Sequence[str], candidate: Sequence[str]) -> List[Tupl
 
 def _distance_ratio(a: Sequence[str], b: Sequence[str]) -> float:
     return _edit_distance(a, b) / max(len(a), len(b), 1)
+
+
+def _spacing_aligned_sequences(outputs: Dict[str, str]) -> Dict[str, List[str]]:
+    """Align exact token split/merge variants across model outputs.
+
+    A pair such as ``قلت لهم`` and ``قلتلهم`` has identical letters but a
+    different token boundary. We canonicalize that boundary only for voting,
+    and only when another model actually supplies the concatenated form.
+    Likewise, detach a leading conjunction و only when another model supplies
+    the exact base token, so ``وقلت لهم`` can vote for the same verb phrase
+    while retaining a separate vote for the conjunction.
+    """
+    sequences = {model: text.split() for model, text in outputs.items()}
+
+    # In a cross-model-supported case, isolate the conjunction so the verb can
+    # align with outputs that omit it. Do not split every initial و blindly.
+    token_sets = {model: set(words) for model, words in sequences.items()}
+    for model, words in sequences.items():
+        split_words: List[str] = []
+        for word in words:
+            base = word[1:] if word.startswith("و") and len(word) > 1 else ""
+            supported_elsewhere = any(
+                other != model and base in other_tokens
+                for other, other_tokens in token_sets.items()
+            ) if base else False
+            if supported_elsewhere:
+                split_words.extend(("و", base))
+            else:
+                split_words.append(word)
+        sequences[model] = split_words
+
+    # A two-token form is merged when a different model has the exact joined
+    # token. This is a spacing equivalence, not a general Arabic morphology rule.
+    token_sets = {model: set(words) for model, words in sequences.items()}
+    merge_forms = set()
+    for model, words in sequences.items():
+        for left, right in zip(words, words[1:]):
+            joined = left + right
+            if any(
+                other != model and joined in other_tokens
+                for other, other_tokens in token_sets.items()
+            ):
+                merge_forms.add(joined)
+
+    aligned: Dict[str, List[str]] = {}
+    for model, words in sequences.items():
+        merged: List[str] = []
+        index = 0
+        while index < len(words):
+            if index + 1 < len(words) and words[index] + words[index + 1] in merge_forms:
+                merged.append(words[index] + words[index + 1])
+                index += 2
+            else:
+                merged.append(words[index])
+                index += 1
+        aligned[model] = merged
+    return aligned
 
 
 def _profile_columns(
@@ -264,16 +321,36 @@ def vote_record(record: Dict[str, Any]) -> Dict[str, Any]:
             "vote_reasons": ["no_model_outputs"],
         }
 
+    comparison_sequences = _spacing_aligned_sequences(outputs)
+    comparison_outputs = {
+        model: " ".join(words) for model, words in comparison_sequences.items()
+    }
     pivot_model = min(
         model_order,
         key=lambda model: (
-            sum(_distance_ratio(outputs[model].split(), outputs[other].split())
+            sum(_distance_ratio(comparison_sequences[model], comparison_sequences[other])
                 for other in model_order),
             model_order.index(model),
         ),
     )
-    slots = _vote_columns(outputs, model_order, pivot_model)
+    slots = _vote_columns(comparison_outputs, model_order, pivot_model)
     raw_spelling_votes = _raw_spelling_votes(record, model_order)
+    for slot in slots:
+        slot["consensus_raw_token"] = (
+            _preferred_raw_spelling(slot["consensus_token"], raw_spelling_votes)
+            if slot.get("consensus_token") is not None else None
+        )
+        slot["leading_raw_token"] = (
+            _preferred_raw_spelling(slot["leading_token"], raw_spelling_votes)
+            if slot.get("leading_token") is not None else None
+        )
+        slot["alternative_raw_tokens"] = {
+            alternative["token"]: _preferred_raw_spelling(
+                alternative["token"], raw_spelling_votes
+            )
+            for alternative in slot.get("alternatives", [])
+            if alternative.get("token") is not None
+        }
     # Vote on normalized words, but retain the most common raw model spelling
     # in the proposed transcript. Normalized comparison text should not rewrite
     # valid orthography such as فضائي into its hamza-folded form فضايي.
