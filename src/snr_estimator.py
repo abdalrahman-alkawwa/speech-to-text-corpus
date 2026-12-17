@@ -177,6 +177,30 @@ def frame_powers(audio: np.ndarray, frame_size: int = FRAME_SIZE_SAMPLES) -> np.
     return np.mean(frames ** 2, axis=1)
 
 
+def frame_energy_profile(
+    audio: np.ndarray,
+    frame_size: int = FRAME_SIZE_SAMPLES,
+    noise_power: Optional[float] = None,
+    noise_fraction: float = NOISE_FRACTION,
+    speech_margin_db: float = SPEECH_MARGIN_DB,
+):
+    """Frame powers, the noise floor actually used, and the active-speech mask.
+
+    Shared by :func:`estimate_segmental_snr` and the dashboard's SNR check page
+    (which plots it), so the number and the picture can never disagree.
+    Returns ``(powers, noise_power, active)``.
+    """
+    powers = frame_powers(audio, frame_size)
+    if powers.size == 0:
+        return powers, POWER_FLOOR, np.zeros(0, dtype=bool)
+    if noise_power is None:
+        k = max(1, int(round(noise_fraction * powers.size)))
+        noise_power = float(np.mean(np.sort(powers)[:k]))
+    noise_power = max(float(noise_power), POWER_FLOOR)
+    active = powers > noise_power * 10.0 ** (speech_margin_db / 10.0)
+    return powers, noise_power, active
+
+
 def estimate_segmental_snr(
     audio: np.ndarray,
     frame_size: int = FRAME_SIZE_SAMPLES,
@@ -199,16 +223,11 @@ def estimate_segmental_snr(
     Returns ``None`` if the clip is too short, has no active frames, or the
     speech does not rise above the noise.
     """
-    powers = frame_powers(audio, frame_size)
+    powers, noise_power, active = frame_energy_profile(
+        audio, frame_size, noise_power, noise_fraction, speech_margin_db
+    )
     if powers.size < MIN_FRAMES:
         return None
-
-    if noise_power is None:
-        k = max(1, int(round(noise_fraction * powers.size)))
-        noise_power = float(np.mean(np.sort(powers)[:k]))
-    noise_power = max(float(noise_power), POWER_FLOOR)
-
-    active = powers > noise_power * 10.0 ** (speech_margin_db / 10.0)
     if not active.any():
         return None
     signal_power = float(np.mean(powers[active])) - noise_power
@@ -265,6 +284,42 @@ def noise_power_from_regions(
 # --------------------------------------------------------------------------- #
 # Per-segment and per-video drivers
 # --------------------------------------------------------------------------- #
+def prepare_audio(audio: np.ndarray, sample_rate: int, target_rate: int = EXPECTED_SAMPLE_RATE) -> np.ndarray:
+    """Down-mix to mono and resample to 16 kHz so arbitrary uploads can be scored.
+
+    Pipeline segments are already 16 kHz mono and never go through this; it
+    exists for the dashboard's standalone SNR check.  Returns float64.
+    """
+    x = np.asarray(audio, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if int(sample_rate) != target_rate:
+        from scipy.signal import resample_poly  # local import: only this path needs scipy
+        g = math.gcd(int(sample_rate), target_rate)
+        x = resample_poly(x, target_rate // g, int(sample_rate) // g)
+    return x
+
+
+def estimate_snr_for_audio(
+    audio: np.ndarray,
+    noise_power: Optional[float] = None,
+    name: str = "clip",
+    noise_ref: Optional[str] = None,
+) -> Dict:
+    """Run both SNR methods on in-memory 16 kHz mono audio; manifest-ready record."""
+    wada = estimate_wada_snr(audio)
+    segmental = estimate_segmental_snr(audio, noise_power=noise_power)
+    if noise_ref is None:
+        noise_ref = "recording_silence_regions" if noise_power is not None else "in_clip_quietest_frames"
+    return {
+        "segment_id": name,
+        "snr_wada_db": None if wada is None else round(wada, 2),
+        "snr_segmental_db": None if segmental is None else round(segmental, 2),
+        "snr_noise_ref": noise_ref,
+        "snr_method": SNR_METHOD_TAG,
+    }
+
+
 def estimate_snr_for_segment(wav_path: Path, noise_power: Optional[float] = None) -> Dict:
     """Run both SNR methods on one segment WAV and return a manifest-ready record."""
     wav_path = Path(wav_path)
@@ -273,16 +328,7 @@ def estimate_snr_for_segment(wav_path: Path, noise_power: Optional[float] = None
         raise ValueError(f"{wav_path.name}: sample rate {sr} Hz, expected {EXPECTED_SAMPLE_RATE} Hz")
     if audio.ndim != 1:
         raise ValueError(f"{wav_path.name}: expected mono audio, got shape {audio.shape}")
-
-    wada = estimate_wada_snr(audio)
-    segmental = estimate_segmental_snr(audio, noise_power=noise_power)
-    return {
-        "segment_id": wav_path.stem,
-        "snr_wada_db": None if wada is None else round(wada, 2),
-        "snr_segmental_db": None if segmental is None else round(segmental, 2),
-        "snr_noise_ref": "recording_silence_regions" if noise_power is not None else "in_clip_quietest_frames",
-        "snr_method": SNR_METHOD_TAG,
-    }
+    return estimate_snr_for_audio(audio, noise_power=noise_power, name=wav_path.stem)
 
 
 def video_id_from_segment(wav_path: Path) -> str:

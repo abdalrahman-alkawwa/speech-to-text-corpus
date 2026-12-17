@@ -9,6 +9,7 @@ import csv
 import hashlib
 import math
 import re
+import tempfile
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -28,8 +29,18 @@ from scipy.signal import spectrogram
 
 from src import review_store as rs
 from src import transcriber as asr_transcriber
-from src.pipeline import run_pipeline
-from src.snr_estimator import estimate_wada_snr
+from src.pipeline import run_pipeline, run_segmented_pipeline
+from src.quick_transcribe_ui import render_quick_transcribe
+from src.cut_checker_ui import render_cut_checker
+from src.snr_estimator import (
+    EXPECTED_SAMPLE_RATE,
+    FRAME_SIZE_SAMPLES,
+    SPEECH_MARGIN_DB,
+    estimate_snr_for_audio,
+    estimate_wada_snr,
+    frame_energy_profile,
+    prepare_audio,
+)
 
 META = PROJECT_ROOT / "metadata"
 LABELS = ["speech", "music", "mixed"]
@@ -747,78 +758,117 @@ def _render_pipeline():
     left, right = st.columns([1.85, 1], gap="large")
     with left:
         with st.container(border=True):
-            st.markdown('<div class="cs-panel-title"><span class="cs-icon">↗</span> Source recording</div><p class="cs-panel-sub">Choose the media you want to turn into a labelled corpus.</p>', unsafe_allow_html=True)
-            st.markdown('<div class="cs-panel-title"><span class="cs-icon">⌁</span> Segment duration</div><p class="cs-panel-sub">Enter the minimum and maximum clip lengths for this run.</p>', unsafe_allow_html=True)
-            segment_duration_unit = st.selectbox(
-                "Duration unit",
-                ["Minutes", "Seconds"],
-                key="segment_duration_unit_v4",
+            st.markdown('<div class="cs-panel-title"><span class="cs-icon">↗</span> Source recording</div><p class="cs-panel-sub">Choose a full recording to segment, or feed pre-segmented audio clips directly.</p>', unsafe_allow_html=True)
+            input_mode = st.radio(
+                "Input mode",
+                ["Full recording (URL or file)", "Pre-segmented audio clips (skip segmentation)"],
+                horizontal=True,
+                key="pipeline_input_mode",
             )
-            unit_label = segment_duration_unit.lower()
-            duration_scale = 60.0 if segment_duration_unit == "Minutes" else 1.0
-            duration_cols = st.columns(2)
-            with duration_cols[0]:
-                segment_min_input = st.text_input(
-                    f"Minimum segment length ({unit_label})",
-                    key=f"segment_min_duration_{unit_label}_v4",
-                    placeholder=f"Positive number in {unit_label}",
-                    help="Required for each pipeline run. Decimal values are supported.",
-                )
-            with duration_cols[1]:
-                segment_max_input = st.text_input(
-                    f"Maximum segment length ({unit_label})",
-                    key=f"segment_max_duration_{unit_label}_v4",
-                    placeholder=f"Greater than the minimum, in {unit_label}",
-                    help="Required for each pipeline run. Decimal values are supported.",
-                )
+            pre_segmented = input_mode == "Pre-segmented audio clips (skip segmentation)"
+
+            segment_duration_unit = "Seconds"
+            unit_label = "seconds"
             segment_min_duration = None
             segment_max_duration = None
             duration_input_error = False
-            try:
-                if segment_min_input.strip():
-                    segment_min_duration = float(segment_min_input.strip())
-                if segment_max_input.strip():
-                    segment_max_duration = float(segment_max_input.strip())
-            except ValueError:
-                duration_input_error = True
-            segment_min_duration_sec = (
-                segment_min_duration * duration_scale
-                if segment_min_duration is not None and segment_min_duration > 0
-                else None
-            )
-            segment_max_duration_sec = (
-                segment_max_duration * duration_scale
-                if segment_max_duration is not None and segment_max_duration > 0
-                else None
-            )
-            if segment_min_duration_sec is not None and segment_max_duration_sec is not None:
+            segment_min_duration_sec = None
+            segment_max_duration_sec = None
+
+            if not pre_segmented:
+                st.markdown('<div class="cs-panel-title"><span class="cs-icon">⌁</span> Segment duration</div><p class="cs-panel-sub">Enter the minimum and maximum clip lengths for this run.</p>', unsafe_allow_html=True)
+                segment_duration_unit = st.selectbox(
+                    "Duration unit",
+                    ["Minutes", "Seconds"],
+                    key="segment_duration_unit_v4",
+                )
+                unit_label = segment_duration_unit.lower()
+                duration_scale = 60.0 if segment_duration_unit == "Minutes" else 1.0
+                duration_cols = st.columns(2)
+                with duration_cols[0]:
+                    segment_min_input = st.text_input(
+                        f"Minimum segment length ({unit_label})",
+                        key=f"segment_min_duration_{unit_label}_v4",
+                        placeholder=f"Positive number in {unit_label}",
+                        help="Required for each pipeline run. Decimal values are supported.",
+                    )
+                with duration_cols[1]:
+                    segment_max_input = st.text_input(
+                        f"Maximum segment length ({unit_label})",
+                        key=f"segment_max_duration_{unit_label}_v4",
+                        placeholder=f"Greater than the minimum, in {unit_label}",
+                        help="Required for each pipeline run. Decimal values are supported.",
+                    )
+                try:
+                    if segment_min_input.strip():
+                        segment_min_duration = float(segment_min_input.strip())
+                    if segment_max_input.strip():
+                        segment_max_duration = float(segment_max_input.strip())
+                except ValueError:
+                    duration_input_error = True
+                segment_min_duration_sec = (
+                    segment_min_duration * duration_scale
+                    if segment_min_duration is not None and segment_min_duration > 0
+                    else None
+                )
+                segment_max_duration_sec = (
+                    segment_max_duration * duration_scale
+                    if segment_max_duration is not None and segment_max_duration > 0
+                    else None
+                )
+                if segment_min_duration_sec is not None and segment_max_duration_sec is not None:
+                    st.caption(
+                        f"This run will use {segment_min_duration:g}–{segment_max_duration:g} "
+                        f"{unit_label} ({segment_min_duration_sec:g}–{segment_max_duration_sec:g} seconds)."
+                    )
+                else:
+                    st.caption("Enter both values. The range is required; no duration is assumed.")
                 st.caption(
-                    f"This run will use {segment_min_duration:g}–{segment_max_duration:g} "
-                    f"{unit_label} ({segment_min_duration_sec:g}–{segment_max_duration_sec:g} seconds)."
+                    "Cuts prefer pauses and Whisper word boundaries. Short natural speech regions "
+                    "can remain shorter, and a region with no safe cut can exceed the maximum."
                 )
-            else:
-                st.caption("Enter both values. The range is required; no duration is assumed.")
-            st.caption(
-                "Cuts prefer pauses and Whisper word boundaries. Short natural speech regions "
-                "can remain shorter, and a region with no safe cut can exceed the maximum."
-            )
-            if segment_max_duration_sec and segment_max_duration_sec > 30:
-                st.warning(
-                    "Gemma 4 accepts audio clips up to 30 seconds. If Gemma is selected, "
-                    "set the maximum segment length to 30 seconds or less."
-                )
-            else:
-                st.caption(
-                    "Gemma 4 accepts audio clips up to 30 seconds. Even with a lower "
-                    "maximum, a segment may exceed it when no safe cut is found."
-                )
-            st.divider()
+                if segment_max_duration_sec and segment_max_duration_sec > 30:
+                    st.warning(
+                        "Gemma 4 accepts audio clips up to 30 seconds. If Gemma is selected, "
+                        "set the maximum segment length to 30 seconds or less."
+                    )
+                else:
+                    st.caption(
+                        "Gemma 4 accepts audio clips up to 30 seconds. Even with a lower "
+                        "maximum, a segment may exceed it when no safe cut is found."
+                    )
+                st.divider()
+
             with st.form("pipeline_form", clear_on_submit=False):
-                source = st.text_input(
-                    "Video URL or local media path",
-                    placeholder="https://youtube.com/watch?v=…  or  C:\\Data\\recording.mp4",
-                    help="Paste a supported video URL or the full path to a local audio/video file.",
-                )
+                source = ""
+                seg_uploads = None
+                seg_paths_text = ""
+                seg_dataset_name = ""
+                if pre_segmented:
+                    seg_dataset_name = st.text_input(
+                        "Batch / recording name (optional)",
+                        placeholder="e.g. podcast_ep04_clips",
+                        help="Shown as the recording title in Review and Browse.",
+                    )
+                    seg_uploads = st.file_uploader(
+                        "Upload pre-segmented audio clips",
+                        type=["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma", "webm"],
+                        accept_multiple_files=True,
+                        key="pipeline_segment_uploads",
+                    )
+                    seg_paths_text = st.text_area(
+                        "Or enter local clip / folder paths (one per line)",
+                        height=80,
+                        placeholder="C:\\Data\\segments\\clip_001.wav\nC:\\Data\\segments\\",
+                        help="All audio files in listed folders will be included without re-segmenting.",
+                    )
+                    st.caption("Stages 3–5 (classification and segmentation) will be skipped. Each clip is standardized to 16 kHz mono WAV and sent straight to SNR, ASR, normalization, and voting.")
+                else:
+                    source = st.text_input(
+                        "Video URL or local media path",
+                        placeholder="https://youtube.com/watch?v=…  or  C:\\Data\\recording.mp4",
+                        help="Paste a supported video URL or the full path to a local audio/video file.",
+                    )
                 notes = st.text_area(
                     "Provenance, permissions and context",
                     placeholder="Licence / permission, speaker context, dialect, recording conditions…",
@@ -924,27 +974,37 @@ def _render_pipeline():
             st.caption("Tip: use a small transcription limit first to validate a new source before processing every segment.")
 
     if submitted:
-        if duration_input_error:
-            st.error(f"Segment lengths must be valid numeric values in {unit_label}.")
-            return
-        if (
-            segment_min_duration is not None
-            and (not math.isfinite(segment_min_duration) or segment_min_duration <= 0)
-        ) or (
-            segment_max_duration is not None
-            and (not math.isfinite(segment_max_duration) or segment_max_duration <= 0)
-        ):
-            st.error(f"Both segment lengths must be finite values greater than zero {unit_label}.")
-            return
-        if segment_min_duration_sec is None or segment_max_duration_sec is None:
-            st.error(f"Enter both the minimum and maximum segment lengths in {unit_label}.")
-            return
-        if segment_max_duration_sec <= segment_min_duration_sec:
-            st.error("Maximum segment length must be greater than the minimum.")
-            return
-        if not source.strip():
-            st.error("Enter a video URL or local audio/video path before starting.")
-            return
+        if not pre_segmented:
+            if duration_input_error:
+                st.error(f"Segment lengths must be valid numeric values in {unit_label}.")
+                return
+            if (
+                segment_min_duration is not None
+                and (not math.isfinite(segment_min_duration) or segment_min_duration <= 0)
+            ) or (
+                segment_max_duration is not None
+                and (not math.isfinite(segment_max_duration) or segment_max_duration <= 0)
+            ):
+                st.error(f"Both segment lengths must be finite values greater than zero {unit_label}.")
+                return
+            if segment_min_duration_sec is None or segment_max_duration_sec is None:
+                st.error(f"Enter both the minimum and maximum segment lengths in {unit_label}.")
+                return
+            if segment_max_duration_sec <= segment_min_duration_sec:
+                st.error("Maximum segment length must be greater than the minimum.")
+                return
+            if not source.strip():
+                st.error("Enter a video URL or local audio/video path before starting.")
+                return
+        else:
+            local_seg_paths = [
+                line.strip().strip('"').strip("'")
+                for line in (seg_paths_text or "").splitlines()
+                if line.strip()
+            ]
+            if not seg_uploads and not local_seg_paths:
+                st.error("Upload at least one audio clip or enter a local clip/folder path.")
+                return
 
         st.markdown('<div class="cs-section-head"><h3>Pipeline execution</h3><span>Live output from the processing pipeline</span></div>', unsafe_allow_html=True)
         with st.status("Running the corpus pipeline…", expanded=True) as status:
@@ -964,21 +1024,42 @@ def _render_pipeline():
                 progress_label.caption(f"{message} · Elapsed {elapsed // 60}m {elapsed % 60:02d}s")
 
             try:
-                result = run_pipeline(
-                    url=source.strip(),
-                    notes=notes.strip() or None,
-                    max_segments=None,
-                    run_snr=True,
-                    run_transcription=True,
-                    transcription_limit=int(limit) if limit is not None else None,
-                    transcription_language=transcription_language,
-                    run_gemma_asr=run_gemma_asr,
-                    run_gemini_asr=run_gemini_asr,
-                    run_jais_asr=run_jais_asr,
-                    segment_min_duration_sec=float(segment_min_duration_sec),
-                    segment_max_duration_sec=float(segment_max_duration_sec),
-                    progress_callback=show_pipeline_progress,
-                )
+                if pre_segmented:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        upload_paths = []
+                        for idx, up in enumerate(seg_uploads or []):
+                            target = Path(tmp) / f"{idx:05d}_{Path(up.name).name}"
+                            target.write_bytes(up.getvalue())
+                            upload_paths.append(target)
+                        result = run_segmented_pipeline(
+                            segment_inputs=[*upload_paths, *local_seg_paths],
+                            dataset_name=seg_dataset_name.strip() or None,
+                            notes=notes.strip() or None,
+                            run_snr=True,
+                            run_transcription=True,
+                            transcription_limit=int(limit) if limit is not None else None,
+                            transcription_language=transcription_language,
+                            run_gemma_asr=run_gemma_asr,
+                            run_gemini_asr=run_gemini_asr,
+                            run_jais_asr=run_jais_asr,
+                            progress_callback=show_pipeline_progress,
+                        )
+                else:
+                    result = run_pipeline(
+                        url=source.strip(),
+                        notes=notes.strip() or None,
+                        max_segments=None,
+                        run_snr=True,
+                        run_transcription=True,
+                        transcription_limit=int(limit) if limit is not None else None,
+                        transcription_language=transcription_language,
+                        run_gemma_asr=run_gemma_asr,
+                        run_gemini_asr=run_gemini_asr,
+                        run_jais_asr=run_jais_asr,
+                        segment_min_duration_sec=float(segment_min_duration_sec),
+                        segment_max_duration_sec=float(segment_max_duration_sec),
+                        progress_callback=show_pipeline_progress,
+                    )
                 video_id = result["metadata"]["video_id"]
                 title = result["metadata"].get("title") or video_id
                 regions_count = len(result["regions"])
@@ -1007,12 +1088,15 @@ def _render_pipeline():
                     f'<div class="cs-result-banner"><strong>✓ Processing complete</strong><br><span style="color:#b8c8d1;font-size:.86rem">{html.escape(str(title))} · Recording ID: {html.escape(str(video_id))}</span></div>',
                     unsafe_allow_html=True,
                 )
-                st.caption(
-                    f"Preferred segment range: {segment_min_duration:g}–"
-                    f"{segment_max_duration:g} {unit_label} ({segment_min_duration_sec:g}–"
-                    f"{segment_max_duration_sec:g} seconds). Short natural speech regions may "
-                    "be shorter; clips can exceed the maximum when no safe cut is found."
-                )
+                if pre_segmented:
+                    st.caption("Pre-segmented input: classification and segmentation were skipped.")
+                else:
+                    st.caption(
+                        f"Preferred segment range: {segment_min_duration:g}–"
+                        f"{segment_max_duration:g} {unit_label} ({segment_min_duration_sec:g}–"
+                        f"{segment_max_duration_sec:g} seconds). Short natural speech regions may "
+                        "be shorter; clips can exceed the maximum when no safe cut is found."
+                    )
                 metric_cols = st.columns(4)
                 metric_cols[0].metric("Classified regions", f"{regions_count:,}")
                 metric_cols[1].metric("Exported segments", f"{segments_count:,}")
@@ -2765,12 +2849,179 @@ def _render_analysis():
         st.error(f"Could not read or edit region records: {exc}")
 
 
+SNR_UPLOAD_TYPES = ["wav", "flac", "ogg", "mp3"]
+SNR_CLEAN_DB = 20.0       # same rule the review page uses for the initial "clean" tag
+SNR_DISAGREE_DB = 6.0     # WADA vs frame-energy gap that deserves a listen
+
+
+@st.cache_data(show_spinner=False)
+def _decode_upload(payload: bytes):
+    """Decode an uploaded file to 16 kHz mono float64. Returns (audio, native_sr, channels)."""
+    data, native_sr = sf.read(io.BytesIO(payload), dtype="float64", always_2d=False)
+    channels = 1 if data.ndim == 1 else data.shape[1]
+    return prepare_audio(data, native_sr), int(native_sr), int(channels)
+
+
+def _snr_profile_figure(audio, noise_power):
+    """Frame energy (dB) over time, with the noise floor and active-speech frames marked."""
+    powers, floor, active = frame_energy_profile(audio, noise_power=noise_power)
+    if powers.size == 0:
+        return None
+    frame_sec = FRAME_SIZE_SAMPLES / EXPECTED_SAMPLE_RATE
+    times = (np.arange(powers.size) + 0.5) * frame_sec
+    db = 10.0 * np.log10(np.maximum(powers, 1e-12))
+    floor_db = 10.0 * math.log10(floor)
+    figure, axis = plt.subplots(figsize=(12, 2.4))
+    axis.plot(times, db, color="#56c5b5", linewidth=1.1, alpha=.85)
+    axis.scatter(times[active], db[active], s=14, color="#e15b70", label="Active speech frames", zorder=3)
+    axis.axhline(floor_db, color="#f0b429", linewidth=1.2, label=f"Noise floor ({floor_db:.1f} dBFS)")
+    axis.axhline(floor_db + SPEECH_MARGIN_DB, color="#f0b429", linewidth=.9, linestyle="--",
+                 label=f"Speech threshold (+{SPEECH_MARGIN_DB:.0f} dB)")
+    axis.set_xlim(0, powers.size * frame_sec)
+    axis.set_xlabel("Time (seconds)")
+    axis.set_ylabel("Frame power (dBFS)")
+    axis.grid(alpha=.16)
+    axis.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, fontsize=8, ncol=3)
+    figure.tight_layout()
+    return figure
+
+
+def _render_snr_check():
+    """Standalone SNR check: upload clips and score them without running the pipeline."""
+    st.markdown(
+        """<section class="cs-hero">
+          <div class="cs-eyebrow">CORPUS STUDIO  /  QUICK TOOLS</div>
+          <h1>SNR check</h1>
+          <p>Drop in one or more audio clips and get the same two SNR estimates the pipeline computes (WADA and frame-energy), without ingesting, classifying or transcribing anything. Nothing is saved to the corpus.</p>
+          <div class="cs-hero-meta">
+            <span class="cs-chip">◎ WADA-SNR (blind)</span>
+            <span class="cs-chip">⌁ Frame-energy SNR</span>
+            <span class="cs-chip">✦ Any sample rate, resampled to 16 kHz</span>
+          </div>
+        </section>""",
+        unsafe_allow_html=True,
+    )
+
+    left, right = st.columns([1.85, 1], gap="large")
+    with left:
+        st.markdown('<div class="cs-panel-title"><span class="cs-icon">↑</span> Audio clips</div><p class="cs-panel-sub">WAV, FLAC, OGG or MP3. Stereo is averaged to mono.</p>', unsafe_allow_html=True)
+        uploads = st.file_uploader(
+            "Audio clips", type=SNR_UPLOAD_TYPES, accept_multiple_files=True,
+            key="snr_check_files", label_visibility="collapsed",
+        )
+        with st.expander("Noise reference (optional)"):
+            st.caption(
+                "The pipeline measures the noise floor from the recording's silence regions. "
+                "Upload a few seconds of room tone / background-only audio to do the same here; "
+                "otherwise the quietest 10% of frames inside each clip are used."
+            )
+            noise_upload = st.file_uploader(
+                "Noise clip", type=SNR_UPLOAD_TYPES, key="snr_check_noise",
+                label_visibility="collapsed",
+            )
+    with right:
+        st.markdown(
+            '<div class="cs-info-panel"><div class="cs-info-kicker">How to read it</div>'
+            '<div class="cs-info-title">Two methods, two failure modes</div>'
+            '<div class="cs-info-copy"><b>WADA</b> is blind and can be fooled by music or reverberation. '
+            '<b>Frame-energy</b> needs genuinely quiet frames; on speech-only clips it usually under-reads unless you supply a noise reference. '
+            f'When they differ by more than {SNR_DISAGREE_DB:.0f} dB, listen to the clip. '
+            f'The review page tags a clip "clean" at WADA ≥ {SNR_CLEAN_DB:.0f} dB.</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    if not uploads:
+        st.info("Upload one or more clips to see their SNR.")
+        return
+
+    noise_power = None
+    noise_ref = None
+    if noise_upload is not None:
+        try:
+            noise_audio, _, _ = _decode_upload(noise_upload.getvalue())
+        except (RuntimeError, ValueError) as exc:
+            st.error(f"Could not read the noise clip ({noise_upload.name}): {exc}")
+            return
+        if noise_audio.size == 0 or not float(np.max(np.abs(noise_audio))) > 0.0:
+            st.error("The noise clip is empty or digitally silent, so it cannot be used as a reference.")
+            return
+        if noise_audio.size < EXPECTED_SAMPLE_RATE // 2:
+            st.warning("The noise clip is shorter than 0.5 s; the noise-floor estimate may be unreliable.")
+        noise_power = float(np.mean(noise_audio ** 2))
+        noise_ref = "uploaded_noise_clip"
+
+    rows, details = [], []
+    for upload in uploads:
+        try:
+            audio, native_sr, channels = _decode_upload(upload.getvalue())
+        except (RuntimeError, ValueError) as exc:
+            st.error(f"Could not read {upload.name}: {str(exc).rstrip('.')}. If this is an MP3, it needs libsndfile 1.1 or newer; converting to WAV always works.")
+            continue
+        if audio.size == 0:
+            st.error(f"{upload.name} contains no audio.")
+            continue
+        record = estimate_snr_for_audio(audio, noise_power=noise_power, name=upload.name, noise_ref=noise_ref)
+        wada, seg = record["snr_wada_db"], record["snr_segmental_db"]
+        notes = []
+        if wada is None:
+            notes.append("WADA unavailable (silent or empty audio)")
+        if seg is None:
+            notes.append("frame-energy SNR unavailable (under 0.2 s, no frames above the noise floor, or speech not above noise)")
+        if wada is not None and seg is not None and abs(wada - seg) > SNR_DISAGREE_DB:
+            notes.append(f"methods disagree by {abs(wada - seg):.1f} dB: listen to this clip")
+        record.update({
+            "duration_sec": round(audio.size / EXPECTED_SAMPLE_RATE, 2),
+            "native_sample_rate_hz": native_sr,
+            "channels": channels,
+            "pipeline_quality_tag": "" if wada is None else ("clean" if wada >= SNR_CLEAN_DB else "noisy"),
+            "notes": "; ".join(notes),
+        })
+        rows.append(record)
+        details.append((upload, audio, record, notes))
+
+    if not rows:
+        return
+
+    st.markdown('<div class="cs-section-head"><h3>Results</h3><span>dB, higher is cleaner</span></div>', unsafe_allow_html=True)
+    if noise_power is None:
+        st.caption("Noise floor: quietest 10% of frames inside each clip. Upload a noise reference above to match the pipeline's room-tone method.")
+    else:
+        st.caption(f"Noise floor: uploaded noise clip ({10.0 * math.log10(max(noise_power, 1e-12)):.1f} dBFS).")
+
+    columns = ["segment_id", "duration_sec", "snr_wada_db", "snr_segmental_db", "pipeline_quality_tag",
+               "native_sample_rate_hz", "channels", "snr_noise_ref", "notes"]
+    frame = pd.DataFrame(rows)[columns].rename(columns={"segment_id": "file"})
+    st.dataframe(frame, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download results (CSV)",
+        frame.to_csv(index=False).encode("utf-8-sig"),
+        file_name="snr_check.csv", mime="text/csv", key="snr_check_csv",
+    )
+
+    st.markdown('<div class="cs-section-head"><h3>Per-clip detail</h3><span>Frame energy over time</span></div>', unsafe_allow_html=True)
+    for index, (upload, audio, record, notes) in enumerate(details):
+        with st.expander(upload.name, expanded=len(details) == 1):
+            metrics = st.columns(3)
+            wada, seg = record["snr_wada_db"], record["snr_segmental_db"]
+            metrics[0].metric("WADA SNR", "n/a" if wada is None else f"{wada:.2f} dB")
+            metrics[1].metric("Frame-energy SNR", "n/a" if seg is None else f"{seg:.2f} dB")
+            metrics[2].metric("Duration", f"{record['duration_sec']:.2f} s")
+            for note in notes:
+                st.warning(note[0].upper() + note[1:])
+            st.audio(upload.getvalue(), format=upload.type or "audio/wav")
+            figure = _snr_profile_figure(audio, noise_power)
+            if figure is None:
+                st.caption("Clip is shorter than one 50 ms frame, so there is no energy profile to plot.")
+            else:
+                st.pyplot(figure, use_container_width=True)
+                plt.close(figure)
+
 with st.sidebar:
     st.markdown('<div style="display:flex;align-items:center;gap:.65rem;margin:.15rem 0 1.35rem"><div style="width:2.45rem;height:2.45rem;display:grid;place-items:center;border-radius:12px;background:linear-gradient(145deg,#e15b70,#a84a6c);font-size:1.25rem">🎙</div><div><div style="font-size:1.02rem;font-weight:800;color:#edf1f7;letter-spacing:-.02em">Corpus Studio</div><div style="font-size:.67rem;color:#91a0b5;letter-spacing:.12em">SPEECH DATA WORKSPACE</div></div></div>', unsafe_allow_html=True)
     st.caption("WORKSPACE NAVIGATION")
     page = st.radio(
         "Workspace",
-        ["Run pipeline", "Review and export", "Browse segments", "Speaker diarization", "Gemma tools", "Audio analysis"],
+        ["Run pipeline", "Review and export", "Browse segments", "Speaker diarization", "Gemma tools", "Quick transcribe", "Audio analysis", "SNR check", "Cut checker"],
         key="workspace_page",
         label_visibility="collapsed",
     )
@@ -2794,5 +3045,11 @@ elif page == "Speaker diarization":
     _render_diarization()
 elif page == "Gemma tools":
     _render_gemma_tools()
+elif page == "Quick transcribe":
+    render_quick_transcribe()
+elif page == "SNR check":
+    _render_snr_check()
+elif page == "Cut checker":
+    render_cut_checker()
 else:
     _render_analysis()

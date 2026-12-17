@@ -26,11 +26,13 @@ python src/pipeline.py "C:\\audio\\talk.mp3" --max-segments 3
 """
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
 import sys
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Sequence, Tuple, Union
 
@@ -51,8 +53,9 @@ METADATA_DIR = PROJECT_ROOT / "metadata"
 # 2. IMPORT PROJECT MODULES
 # ============================================================
 
+from src.audio_extractor import extract_audio, validate_audio
 from src.ingest import ingest_video
-from src.local_ingest import ingest_local_file
+from src.local_ingest import ALLOWED_EXTENSIONS, ingest_local_file
 
 from src.visualizer import (
     plot_waveform_and_spectrogram,
@@ -60,7 +63,7 @@ from src.visualizer import (
 )
 
 from src.classifier import classify_audio
-from src.segmenter import export_segments
+from src.segmenter import SEGMENTS_DIR, export_segments
 
 from src.snr_estimator import (
     compute_snr_for_video,
@@ -283,6 +286,291 @@ def _initialize_transcripts(
     )
 
     return transcripts_path
+
+
+def _run_post_segmentation_stages(
+    video_id: str,
+    segments: list,
+    run_snr: bool,
+    run_transcription: bool,
+    transcription_limit: Optional[int],
+    transcription_language: str,
+    run_gemma_asr: bool,
+    run_gemini_asr: bool,
+    run_jais_asr: bool,
+    report_stage,
+) -> dict:
+    """Run Stages 6–9 (SNR, ASR, normalization, evaluation/voting) on exported segments."""
+    snr_records = None
+    if run_snr:
+        _banner(">>> STAGE 6: SIGNAL-TO-NOISE RATIO (WADA + FRAME ENERGY)")
+        report_stage("Stage 6/9 · estimating SNR for every exported segment")
+        snr_records = compute_snr_for_video(video_id, segments_dir=SEGMENTS_DIR)
+        if snr_records:
+            save_snr_records(video_id, snr_records)
+            wada = sorted(r["snr_wada_db"] for r in snr_records if r["snr_wada_db"] is not None)
+            if wada:
+                median_wada = wada[len(wada) // 2]
+                print(
+                    f"[pipeline] WADA SNR over {len(wada)} clips: "
+                    f"min {wada[0]:.1f} / median {median_wada:.1f} / max {wada[-1]:.1f} dB"
+                )
+        else:
+            print("[pipeline] No segments to measure.")
+
+    transcripts_path = None
+    quality_summary_path = None
+    voting_summary_path = None
+    diarization_path = None
+
+    if run_transcription:
+        if not segments:
+            print("[pipeline] No segments available for transcription.")
+        else:
+            transcripts_path = _initialize_transcripts(video_id=video_id, segments=segments)
+            if not transcripts_path.exists():
+                raise FileNotFoundError(f"Transcript JSON is missing before ASR: {transcripts_path}")
+
+            _banner(">>> STAGE 7: ASR TRANSCRIPTION (WHISPER + COHERE)")
+            report_stage("Stage 7/9 · transcribing the selected segments with both ASR engines")
+            print("[pipeline] Starting both transcription engines.")
+            print("[pipeline] Engine A: faster-whisper large-v3-turbo")
+            print("[pipeline] Engine B: Cohere Transcribe Arabic")
+            print(f"[pipeline] Transcript file: {transcripts_path}")
+
+            transcriber.run_engines(
+                video_ids=[video_id],
+                engines="both",
+                limit=transcription_limit,
+                force=False,
+                language=transcription_language,
+            )
+            if run_jais_asr:
+                report_stage("Stage 7/9 · comparing segments with local Jais-ASR · EG")
+                transcriber.transcribe_video_jais_asr(
+                    video_id,
+                    limit=transcription_limit,
+                    force=False,
+                    language=transcription_language,
+                )
+            if run_gemma_asr:
+                report_stage("Stage 7/9 · transcribing selected segments with optional Gemma 4 audio ASR")
+                transcriber.transcribe_video_c(
+                    video_id,
+                    limit=transcription_limit,
+                    force=False,
+                    language=transcription_language,
+                )
+            if run_gemini_asr:
+                report_stage("Stage 7/9 · comparing segments with Gemini audio ASR (last comparison)")
+                try:
+                    transcriber.transcribe_video_gemini(
+                        video_id,
+                        limit=transcription_limit,
+                        force=False,
+                        language=transcription_language,
+                    )
+                except Exception as exc:
+                    print(
+                        "[pipeline] Gemini comparison failed; continuing with "
+                        f"saved model outputs. Details: {exc}"
+                    )
+                    report_stage("Stage 7/9 · Gemini unavailable; continuing with saved model outputs")
+
+            if not transcripts_path.is_file():
+                raise FileNotFoundError(f"Transcription did not produce the expected file: {transcripts_path}")
+            print("[pipeline] Both ASR engines completed.")
+
+            _banner(">>> STAGE 8: ARABIC TRANSCRIPT NORMALIZATION")
+            report_stage("Stage 8/9 · normalizing Arabic transcripts for comparison")
+            normalizer.normalize_video(video_id)
+            print("[pipeline] Transcript normalization completed.")
+
+            _banner(">>> STAGE 9: EQUAL-WEIGHT ASR VOTING")
+            report_stage("Stage 9/9 · voting across available ASR transcripts")
+            evaluator.evaluate_video(video_id, include_transcript_triage=False)
+            quality_summary_path = METADATA_DIR / f"{video_id}_quality_summary.json"
+            vote_summary = voter.evaluate_video(video_id)
+            voting_summary_path = METADATA_DIR / f"{video_id}_voting_summary.json"
+            print(f"[pipeline] Voting completed: {vote_summary['counts']}")
+
+    return {
+        "snr_records": snr_records,
+        "transcripts_path": transcripts_path,
+        "quality_summary_path": quality_summary_path,
+        "voting_summary_path": voting_summary_path,
+        "diarization_path": diarization_path,
+    }
+
+
+def collect_segment_files(inputs: Sequence[Union[str, Path]]) -> list[Path]:
+    """Expand file/folder paths into an ordered, deduplicated list of audio files."""
+    files: list[Path] = []
+    seen: set[str] = set()
+    for item in inputs:
+        p = Path(str(item).strip().strip('"').strip("'")).expanduser()
+        if p.is_dir():
+            candidates = sorted(
+                f for f in p.rglob("*")
+                if f.is_file() and f.suffix.lower() in ALLOWED_EXTENSIONS
+            )
+        elif p.is_file():
+            if p.suffix.lower() not in ALLOWED_EXTENSIONS:
+                raise ValueError(f"Unsupported audio extension for segment '{p.name}': {p.suffix}")
+            candidates = [p]
+        else:
+            raise FileNotFoundError(f"Segment path not found: {p}")
+        for f in candidates:
+            key = str(f.resolve())
+            if key not in seen:
+                seen.add(key)
+                files.append(f)
+    if not files:
+        raise ValueError("No supported audio segment files were found.")
+    return files
+
+
+def _batch_video_id(files: Sequence[Path]) -> str:
+    """Deterministic ASCII-safe recording ID for a batch of pre-segmented clips."""
+    digest = hashlib.sha256()
+    for path in files:
+        file_hash = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                file_hash.update(chunk)
+        digest.update(file_hash.hexdigest().encode("ascii"))
+    return f"seg_{digest.hexdigest()[:12]}"
+
+
+def run_segmented_pipeline(
+    segment_inputs: Sequence[Union[str, Path]],
+    dataset_name: Optional[str] = None,
+    notes: Optional[str] = None,
+    run_snr: bool = True,
+    run_transcription: bool = False,
+    transcription_limit: Optional[int] = None,
+    progress_callback=None,
+    transcription_language: str = "auto",
+    run_gemma_asr: bool = False,
+    run_gemini_asr: bool = False,
+    run_jais_asr: bool = False,
+) -> dict:
+    """Run the pipeline on already-segmented clips, skipping classification and segmentation."""
+    transcriber.validate_optional_asr_setup(
+        run_gemini=run_gemini_asr,
+        run_jais_asr=run_jais_asr,
+    )
+    files = collect_segment_files(segment_inputs)
+    video_id = _batch_video_id(files)
+    title = (dataset_name or "").strip() or (
+        files[0].parent.name if len(files) > 1 and files[0].parent.name else files[0].stem
+    )
+
+    def report_stage(message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(message)
+
+    _banner(">>> STAGE 1 & 2: PREPARING PRE-SEGMENTED CLIPS (SKIPPING SEGMENTATION)")
+    report_stage(f"Stage 2/9 · standardizing {len(files)} pre-segmented clip(s) (skipping segmentation)")
+
+    SEGMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    for stale in SEGMENTS_DIR.glob(f"{video_id}_seg_*.wav"):
+        stale.unlink()
+
+    segments = []
+    total_duration = 0.0
+    for idx, src_path in enumerate(files, start=1):
+        segment_id = f"{video_id}_seg_{idx:06d}"
+        dest_wav = SEGMENTS_DIR / f"{segment_id}.wav"
+        copied = False
+        if src_path.suffix.lower() == ".wav":
+            try:
+                info = validate_audio(src_path)
+                if info.get("valid"):
+                    shutil.copy2(src_path, dest_wav)
+                    copied = True
+            except Exception:
+                copied = False
+        if not copied:
+            extract_audio(src_path, dest_wav, sample_rate=16000, channels=1, overwrite=True)
+        info = validate_audio(dest_wav)
+        duration_sec = float(info["duration_seconds"])
+        total_duration += duration_sec
+        segments.append({
+            "video_id": video_id,
+            "segment_id": segment_id,
+            "audio_path": f"data/segments/{segment_id}.wav",
+            "source_file": src_path.name,
+            "start_sec": 0.0,
+            "end_sec": round(duration_sec, 3),
+            "duration_sec": round(duration_sec, 3),
+            "region_label": "speech",
+            "confidence_score": 1.0,
+            "boundary_method": "pre_segmented",
+            "boundary_check": "auto_verified",
+            "preferred_min_duration_sec": None,
+            "preferred_max_duration_sec": None,
+            "strict_word_boundaries": False,
+            "cut_energy_db": None,
+            "acoustic_depth_db": None,
+            "alignment_confidence": None,
+            "pause_ms": None,
+            "pause_depth_db": None,
+            "whisper_word_timestamps": [],
+        })
+
+    METADATA_DIR.mkdir(parents=True, exist_ok=True)
+    manifest_path = METADATA_DIR / f"{video_id}_segments.json"
+    manifest_path.write_text(json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    metadata = {
+        "video_id": video_id,
+        "title": title,
+        "source_type": "pre_segmented",
+        "source_url": None,
+        "notes": notes or DEFAULT_NOTES_FILE,
+        "ingested_at": datetime.now(timezone.utc).isoformat(),
+        "segment_count": len(segments),
+        "audio_properties": {
+            "duration_seconds": round(total_duration, 3),
+            "sample_rate": 16000,
+            "channels": 1,
+            "processed_file": None,
+        },
+    }
+    (METADATA_DIR / f"{video_id}.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    archived = _archive_stale_outputs(video_id)
+    post = _run_post_segmentation_stages(
+        video_id=video_id,
+        segments=segments,
+        run_snr=run_snr,
+        run_transcription=run_transcription,
+        transcription_limit=transcription_limit,
+        transcription_language=transcription_language,
+        run_gemma_asr=run_gemma_asr,
+        run_gemini_asr=run_gemini_asr,
+        run_jais_asr=run_jais_asr,
+        report_stage=report_stage,
+    )
+
+    return {
+        "metadata": metadata,
+        "source_kind": "segments",
+        "wav_path": None,
+        "spec_plot": None,
+        "env_plot": None,
+        "regions": [],
+        "segments": segments,
+        "archived_results": archived,
+        "snr_records": post["snr_records"],
+        "transcripts_path": post["transcripts_path"],
+        "diarization_path": post["diarization_path"],
+        "quality_summary_path": post["quality_summary_path"],
+        "voting_summary_path": post["voting_summary_path"],
+    }
 
 
 # ============================================================
@@ -512,246 +800,23 @@ def run_pipeline(
 
     archived = _archive_stale_outputs(video_id)
 
-    # ========================================================
-    # STAGE 6: SIGNAL-TO-NOISE RATIO
-    # ========================================================
-
-    snr_records = None
-
-    if run_snr:
-
-        _banner(
-            ">>> STAGE 6: SIGNAL-TO-NOISE RATIO "
-            "(WADA + FRAME ENERGY)"
-        )
-        report_stage("Stage 6/9 · estimating SNR for every exported segment")
-
-        snr_records = compute_snr_for_video(
-            video_id
-        )
-
-        if snr_records:
-
-            save_snr_records(
-                video_id,
-                snr_records,
-            )
-
-            wada = sorted(
-                r["snr_wada_db"]
-                for r in snr_records
-                if r["snr_wada_db"] is not None
-            )
-
-            if wada:
-
-                median_wada = wada[len(wada) // 2]
-
-                print(
-                    f"[pipeline] WADA SNR over {len(wada)} clips: "
-                    f"min {wada[0]:.1f} / "
-                    f"median {median_wada:.1f} / "
-                    f"max {wada[-1]:.1f} dB"
-                )
-
-        else:
-
-            print("[pipeline] No segments to measure.")
-
-    # ========================================================
-    # STAGES 7, 8 & 9: ASR, NORMALIZATION AND EVALUATION
-    # ========================================================
-
-    transcripts_path = None
-    quality_summary_path = None
-    voting_summary_path = None
-    diarization_path = None
-
-    if run_transcription:
-
-        if not segments:
-
-            print(
-                "[pipeline] No segments available "
-                "for transcription."
-            )
-
-        else:
-
-            # ------------------------------------------------
-            # PREPARE TRANSCRIPT RECORDS
-            # ------------------------------------------------
-
-            # IMPORTANT:
-            # This MUST happen before run_engines().
-            #
-            # The transcriber loads the existing transcript
-            # JSON file. It does not initialize it itself.
-            #
-            # We create it from the newly exported segments.
-
-            transcripts_path = _initialize_transcripts(
-                video_id=video_id,
-                segments=segments,
-            )
-
-            # Confirm the file exists before loading ASR models.
-            if not transcripts_path.exists():
-
-                raise FileNotFoundError(
-                    "Transcript JSON is missing before ASR: "
-                    f"{transcripts_path}"
-                )
-
-            # ------------------------------------------------
-            # STAGE 7: BOTH ASR ENGINES
-            # ------------------------------------------------
-
-            _banner(
-                ">>> STAGE 7: ASR TRANSCRIPTION "
-                "(WHISPER + COHERE)"
-            )
-            report_stage("Stage 7/9 · transcribing the selected segments with both ASR engines")
-
-            print(
-                "[pipeline] Starting both transcription engines."
-            )
-
-            print(
-                "[pipeline] Engine A: faster-whisper large-v3-turbo"
-            )
-
-            print(
-                "[pipeline] Engine B: Cohere Transcribe Arabic"
-            )
-
-            print(
-                f"[pipeline] Transcript file: {transcripts_path}"
-            )
-
-            # run_engines() handles the complete model lifecycle:
-            #
-            # 1. Load Whisper.
-            # 2. Transcribe all segments.
-            # 3. Unload Whisper and release GPU memory.
-            # 4. Load Cohere.
-            # 5. Transcribe all segments.
-            # 6. Unload Cohere and release GPU memory.
-            # TEMPORARY CUDA DIAGNOSTICS
-            import ctranslate2
-            import os
-
-            print("\n[CUDA DIAGNOSTICS]")
-            print("CUDA devices:", ctranslate2.get_cuda_device_count())
-            print("DLL handles:", len(transcriber._DLL_HANDLES))
-            print("PATH contains cuBLAS:", "cublas" in os.environ.get("PATH", "").lower())
-            print("[END CUDA DIAGNOSTICS]\n")
-
-            transcriber.run_engines(
-                video_ids=[video_id],
-                engines="both",
-                limit=transcription_limit,
-                force=False,
-                language=transcription_language,
-            )
-            if run_jais_asr:
-                report_stage("Stage 7/9 · comparing segments with local Jais-ASR · EG")
-                transcriber.transcribe_video_jais_asr(
-                    video_id,
-                    limit=transcription_limit,
-                    force=False,
-                    language=transcription_language,
-                )
-            if run_gemma_asr:
-                report_stage("Stage 7/9 · transcribing selected segments with optional Gemma 4 audio ASR")
-                transcriber.transcribe_video_c(
-                    video_id,
-                    limit=transcription_limit,
-                    force=False,
-                    language=transcription_language,
-                )
-            # Run cloud Gemini after every local comparison. If its API call
-            # fails or times out, retain the completed local transcripts and
-            # continue through normalization and triage.
-            if run_gemini_asr:
-                report_stage("Stage 7/9 · comparing segments with Gemini audio ASR (last comparison)")
-                try:
-                    transcriber.transcribe_video_gemini(
-                        video_id,
-                        limit=transcription_limit,
-                        force=False,
-                        language=transcription_language,
-                    )
-                except Exception as exc:
-                    print(
-                        "[pipeline] Gemini comparison failed; continuing with "
-                        f"saved model outputs. Details: {exc}"
-                    )
-                    report_stage(
-                        "Stage 7/9 · Gemini unavailable; continuing with saved model outputs"
-                    )
-
-            # Confirm the transcript file still exists.
-            if not transcripts_path.is_file():
-
-                raise FileNotFoundError(
-                    "Transcription did not produce the expected "
-                    f"file: {transcripts_path}"
-                )
-
-            print(
-                "[pipeline] Both ASR engines completed."
-            )
-
-            # ------------------------------------------------
-            # STAGE 8: NORMALIZATION
-            # ------------------------------------------------
-
-            _banner(
-                ">>> STAGE 8: ARABIC TRANSCRIPT NORMALIZATION"
-            )
-            report_stage("Stage 8/9 · normalizing Arabic transcripts for comparison")
-
-            print(
-                "[pipeline] Normalizing Engine A and Engine B transcripts."
-            )
-
-            normalizer.normalize_video(
-                video_id
-            )
-
-            print(
-                "[pipeline] Transcript normalization completed."
-            )
-
-            # ------------------------------------------------
-            # STAGE 9: MODEL VOTING AND INDEPENDENT QUALITY FLAGS
-            # ------------------------------------------------
-
-            _banner(
-                ">>> STAGE 9: EQUAL-WEIGHT ASR VOTING"
-            )
-            report_stage("Stage 9/9 · voting across available ASR transcripts")
-
-            print(
-                "[pipeline] Calculating A/B diagnostics and independent quality flags."
-            )
-
-            evaluator.evaluate_video(
-                video_id, include_transcript_triage=False
-            )
-
-            quality_summary_path = (
-                METADATA_DIR
-                / f"{video_id}_quality_summary.json"
-            )
-
-            vote_summary = voter.evaluate_video(video_id)
-            voting_summary_path = METADATA_DIR / f"{video_id}_voting_summary.json"
-
-            print(
-                f"[pipeline] Voting completed: {vote_summary['counts']}"
-            )
+    post = _run_post_segmentation_stages(
+        video_id=video_id,
+        segments=segments,
+        run_snr=run_snr,
+        run_transcription=run_transcription,
+        transcription_limit=transcription_limit,
+        transcription_language=transcription_language,
+        run_gemma_asr=run_gemma_asr,
+        run_gemini_asr=run_gemini_asr,
+        run_jais_asr=run_jais_asr,
+        report_stage=report_stage,
+    )
+    snr_records = post["snr_records"]
+    transcripts_path = post["transcripts_path"]
+    quality_summary_path = post["quality_summary_path"]
+    voting_summary_path = post["voting_summary_path"]
+    diarization_path = post["diarization_path"]
 
     # ========================================================
     # FINAL SUMMARY
@@ -982,6 +1047,12 @@ def main(
         ),
     )
 
+    parser.add_argument(
+        "--segments",
+        action="store_true",
+        help="Treat source as a pre-segmented clip file or folder and skip segmentation.",
+    )
+
     args = parser.parse_args(argv)
 
     # --------------------------------------------------------
@@ -995,6 +1066,15 @@ def main(
             run_snr=not args.no_snr,
         )
 
+        return 0
+
+    if args.segments:
+        run_segmented_pipeline(
+            segment_inputs=[args.source],
+            notes=args.notes or DEFAULT_NOTES_FILE,
+            run_snr=not args.no_snr,
+            run_transcription=not args.no_transcribe,
+        )
         return 0
 
     # --------------------------------------------------------
