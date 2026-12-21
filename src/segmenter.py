@@ -45,7 +45,8 @@ PADDING_SEC = 0.15
 # Set each pause-detection frame to 320 samples, which is 20 ms at 16 kHz.
 CUT_FRAME_SAMPLES = 320            # 20 ms frames at 16 kHz
 # Require a quiet run to last at least 0.15 seconds before treating it as a pause.
-MIN_PAUSE_SEC = 0.15               # shorter dips are word-internal closures, not pauses
+MIN_PAUSE_SEC = 0.25               # long stop closures can reach ~0.15 s
+MIN_CUT_DEPTH_DB = 10.0            # any cut must be this far below speech level
 # Require pause frames to be at least 15 dB quieter than the estimated speech level.
 PAUSE_DEPTH_DB = 15.0              # a pause frame is >= 15 dB below the local speech level
 # Estimate local speech loudness using the 75th percentile of frame energies.
@@ -169,6 +170,7 @@ def _find_pause_cut_in_window(
     threshold: float,
     target_time: float,
     min_segment_duration_sec: float = MIN_SEGMENT_DURATION_SEC,
+    word_timestamps: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Find the best qualifying pause inside one search window.
 
@@ -213,6 +215,14 @@ def _find_pause_cut_in_window(
         # makes the pause nearest target_time receive the higher score.
         return (run[1] - run[0], -abs(centre_t - target_time))
 
+    runs = [
+        r for r in runs
+        if not _cut_splits_word(
+            win_start + 0.5 * (r[0] + r[1]) * frame_sec, word_timestamps or []
+        )
+    ]
+    if not runs:
+        return None
     lo, hi = max(runs, key=score)
     # Average the ORIGINAL frame energies across the winning pause.
     mean_db = float(np.mean(energy[lo:hi]))
@@ -494,6 +504,7 @@ def find_cut_point_details(
         seen_pause_cuts = set()
         for window_sec in (primary_window, wide_window, full_range_window):
             pause_details = _find_pause_cut_in_window(
+                word_timestamps=word_timestamps,
                 audio=audio,
                 sr=sr,
                 current_cut_sec=current_cut_sec,
@@ -540,6 +551,12 @@ def find_cut_point_details(
             speech_db,
         ))
 
+    # Reject word gaps that are not actually quiet in the waveform.
+    candidates = [
+        item for item in candidates
+        if (item.get("acoustic_depth_db") or 0.0) >= MIN_CUT_DEPTH_DB
+    ]
+
     if candidates:
         target_time = current_cut_sec + 0.5 * (primary_window[0] + primary_window[1])
         return max(
@@ -558,6 +575,25 @@ def find_cut_point_details(
     # below keeps this remainder whole and sends it for manual review.
     # With strict boundaries and no usable alignment, keep the remainder whole.
     # This avoids an unverified internal cut and flags the over-range segment.
+    if strict_word_boundaries and speech_db is not None:
+        offset = max_segment_duration_sec
+        while offset < remaining_sec:
+            later = _find_pause_cut_in_window(
+                audio=audio, sr=sr, current_cut_sec=current_cut_sec,
+                region_end_sec=region_end_sec,
+                window_sec=(offset, offset + 5.0),
+                frame_sec=frame_sec, min_frames=min_frames,
+                threshold=speech_db - PAUSE_DEPTH_DB,
+                target_time=current_cut_sec + offset,
+                min_segment_duration_sec=min_segment_duration_sec,
+                word_timestamps=word_timestamps,
+            )
+            if later is not None:
+                later["status"] = "flagged_manual_review"  # over-length clip
+                later["pause_depth_db"] = speech_db - later["cut_energy_db"]
+                return later
+            offset += 4.5  # overlap so a pause on a window edge is not missed
+
     if strict_word_boundaries:
         return {
             "cut_sec": region_end_sec,

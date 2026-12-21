@@ -62,10 +62,12 @@ def _edge_color(risk: Optional[float], cfg: cc.CutSettings) -> str:
     return RISK_COLORS[cc.verdict_for(risk, cfg)]
 
 
-def _release_models(timer: Optional[cc.WordTimer]) -> None:
-    """Free Whisper before the other pages load Cohere/Gemma (same pattern as the review page)."""
+def _release_models(timer: Optional[cc.WordTimer], vad: Optional[cc.EdgeVAD] = None) -> None:
+    """Free Whisper and Silero VAD before the other pages load Cohere/Gemma."""
     if timer is not None:
         timer.release()
+    if vad is not None:
+        vad.release()
     gc.collect()
     try:
         import torch
@@ -85,10 +87,20 @@ def _release_models(timer: Optional[cc.WordTimer]) -> None:
 # --------------------------------------------------------------------------- #
 # Running the check
 # --------------------------------------------------------------------------- #
-def _run_checks(files, use_whisper: bool, model_name: str, language: Optional[str]):
-    """Decode every upload and (optionally) get Whisper word times. Scoring happens later."""
+def _run_checks(files, use_vad: bool, use_whisper: bool, model_name: str, language: Optional[str]):
+    """Decode every upload and (optionally) run Silero VAD + Whisper word times."""
     raw: List[Dict[str, Any]] = []
     with st.status("Checking uploaded clips…", expanded=True) as status:
+        vad = None
+        if use_vad:
+            status.write("Loading Silero VAD…")
+            try:
+                vad = cc.EdgeVAD()
+            except Exception as exc:  # noqa: BLE001
+                st.warning(
+                    "Silero VAD is unavailable, so VAD edge scoring will be skipped. "
+                    f"Details: {exc}"
+                )
         timer = None
         if use_whisper:
             status.write(f"Loading faster-whisper ({model_name})…")
@@ -96,7 +108,7 @@ def _run_checks(files, use_whisper: bool, model_name: str, language: Optional[st
                 timer = cc.WordTimer("faster-whisper", model_name, language)
             except RuntimeError as exc:
                 st.warning(
-                    "Whisper is unavailable, so only the acoustic check will run. "
+                    "Whisper is unavailable, so word-boundary scoring will be skipped. "
                     f"Details: {exc}"
                 )
         progress = st.progress(0.0)
@@ -109,27 +121,37 @@ def _run_checks(files, use_whisper: bool, model_name: str, language: Optional[st
                     entry: Dict[str, Any] = {"name": upload.name, "notes": []}
                     try:
                         entry["audio"], entry["sr"] = cc.load_audio(path)
+                        entry["vad_probs"] = None
+                        if vad is not None:
+                            try:
+                                entry["vad_probs"] = vad.edge_probs(entry["audio"], entry["sr"])
+                                if entry["vad_probs"] is None:
+                                    entry["notes"].append("clip too short for VAD edge check")
+                            except Exception as exc:  # noqa: BLE001
+                                entry["notes"].append(
+                                    f"vad failed: {exc} (continuing without it)"
+                                )
                         entry["words"] = None
                         if timer is not None:
                             try:
                                 entry["words"] = timer.words(path)
                             except Exception as exc:  # noqa: BLE001
                                 entry["notes"].append(
-                                    f"whisper failed: {exc} (acoustic check only)"
+                                    f"whisper failed: {exc} (continuing without it)"
                                 )
                     except Exception as exc:  # noqa: BLE001
                         entry["error"] = str(exc)
                     raw.append(entry)
                     progress.progress(index / len(files))
         finally:
-            _release_models(timer)
-            del timer
+            _release_models(timer, vad)
+            del timer, vad
         status.update(label=f"Checked {len(raw)} clip(s)", state="complete", expanded=False)
     return raw
 
 
 def _score(raw: List[Dict[str, Any]], cfg: cc.CutSettings) -> List[Dict[str, Any]]:
-    """Cheap: re-score stored audio so sliders update instantly without re-running Whisper."""
+    """Cheap: re-score stored audio so sliders update instantly without re-running models."""
     records = []
     for entry in raw:
         if entry.get("error"):
@@ -141,6 +163,7 @@ def _score(raw: List[Dict[str, Any]], cfg: cc.CutSettings) -> List[Dict[str, Any
         rec = cc.analyse_audio(
             entry["audio"], entry["sr"], entry["name"],
             entry.get("words"), cfg, entry.get("notes"),
+            vad_probs=entry.get("vad_probs"),
         )
         rec["_audio"], rec["_sr"] = entry["audio"], entry["sr"]
         records.append(rec)
@@ -239,9 +262,16 @@ def _edge_summary(rec: Dict[str, Any], side: str):
     st.metric(f"{side.title()} edge risk", "—" if risk is None else f"{risk:.2f}")
     depth = rec.get(f"{side}_depth_db")
     if depth is not None:
+        trend = rec.get(f"{side}_trend_db")
+        trend_txt = "" if trend is None else f" · trend {trend:+.1f} dB"
         st.caption(
-            f"Acoustic: {depth:.1f} dB below speech · risk "
+            f"Acoustic: {depth:.1f} dB below speech{trend_txt} · risk "
             f"{rec.get(f'{side}_acoustic_risk', 0):.2f}"
+        )
+    if rec.get(f"{side}_vad_risk") is not None:
+        st.caption(
+            f"VAD: speech p={rec.get(f'{side}_vad_prob', 0):.2f} · "
+            f"risk {rec[f'{side}_vad_risk']:.2f}"
         )
     if rec.get(f"{side}_whisper_risk") is not None:
         st.caption(
@@ -276,10 +306,19 @@ def _render_detail(rec: Dict[str, Any], cfg: cc.CutSettings):
             _edge_summary(rec, "start")
         with metric_cols[1]:
             _edge_summary(rec, "end")
+        signals = ["acoustic"]
+        if rec.get("used_vad"):
+            signals.append("VAD")
+        if rec.get("used_whisper"):
+            signals.append("Whisper")
+        noise_txt = (
+            "" if rec.get("noise_floor_db") is None
+            else f" · noise {rec['noise_floor_db']} dBFS (contrast {rec.get('contrast_db')} dB)"
+        )
         st.caption(
             f"Duration {rec['duration_sec']:.2f} s · speech level "
             f"{'—' if rec.get('speech_level_db') is None else str(rec['speech_level_db']) + ' dBFS'}"
-            f" · {'Whisper + acoustic' if rec.get('used_whisper') else 'acoustic only'}"
+            f"{noise_txt} · {' + '.join(signals)}"
         )
 
     if rec.get("_audio") is not None and rec.get("speech_level_db") is not None:
@@ -322,32 +361,44 @@ def _settings_from_ui() -> cc.CutSettings:
             help="Between this and the flag threshold the clip is REVIEW.",
             key="cut_checker_review_risk",
         )
-        acoustic_share = cols[2].slider(
-            "Acoustic weight", 0.0, 1.0, defaults.w_acoustic, 0.05,
-            help="Whisper gets the remainder. Ignored when Whisper words are unavailable.",
-            key="cut_checker_w_acoustic",
+        gap = cols[2].slider(
+            "Whisper gap tolerance (s)", 0.02, 0.4, defaults.whisper_gap_sec, 0.01,
+            help="A word boundary closer to the clip edge than this raises Whisper risk.",
+            key="cut_checker_whisper_gap",
         )
         cols = st.columns(3)
+        w_acoustic = cols[0].slider(
+            "Acoustic weight", 0.0, 1.0, defaults.w_acoustic, 0.05,
+            help="Relative weight of acoustic evidence (renormalised over available signals).",
+            key="cut_checker_w_acoustic",
+        )
+        w_vad = cols[1].slider(
+            "VAD weight", 0.0, 1.0, defaults.w_vad, 0.05,
+            help="Relative weight of Silero VAD edge speech probability.",
+            key="cut_checker_w_vad",
+        )
+        w_whisper = cols[2].slider(
+            "Whisper weight", 0.0, 1.0, defaults.w_whisper, 0.05,
+            help="Relative weight of Whisper word-boundary proximity.",
+            key="cut_checker_w_whisper",
+        )
+        cols = st.columns(2)
         pause_depth = cols[0].slider(
             "Clean edge needs ≥ dB below speech", 6.0, 30.0, defaults.pause_depth_db, 1.0,
-            help="Same 15 dB the segmenter requires of a pause.",
+            help="Absolute pause depth; noisy clips can also pass via the relative noise-floor check.",
             key="cut_checker_pause_depth",
         )
         full_risk = cols[1].slider(
             "Full risk at ≤ dB below speech", 0.0, 12.0, defaults.full_risk_db, 1.0,
             key="cut_checker_full_risk",
         )
-        gap = cols[2].slider(
-            "Whisper gap tolerance (s)", 0.02, 0.4, defaults.whisper_gap_sec, 0.01,
-            help="A word boundary closer to the clip edge than this raises Whisper risk.",
-            key="cut_checker_whisper_gap",
-        )
     return cc.CutSettings(
         pause_depth_db=pause_depth,
         full_risk_db=min(full_risk, pause_depth - 1.0),
         whisper_gap_sec=gap,
-        w_acoustic=acoustic_share,
-        w_whisper=1.0 - acoustic_share,
+        w_acoustic=w_acoustic,
+        w_vad=w_vad,
+        w_whisper=w_whisper,
         flag_risk=flag_risk,
         review_risk=min(review_risk, flag_risk),
     )
@@ -357,8 +408,8 @@ def render_cut_checker():
     st.title("Cut checker")
     st.caption(
         "Upload audio clips from anywhere and see whether each one was cut mid-word. "
-        "Each edge is scored from the audio itself (is the cut inside a pause?) and, "
-        "optionally, from Whisper word timestamps (does a word touch the edge?)."
+        "Each edge is scored from the audio itself (level, trend, and click checks), "
+        "optional Silero VAD edge speech probability, and optional Whisper word timestamps."
     )
 
     with st.container(border=True):
@@ -367,17 +418,22 @@ def render_cut_checker():
             key="cut_checker_files",
             help="WAV and FLAC always work; MP3/M4A and other formats may need ffmpeg.",
         )
-        option_cols = st.columns([1, 1, 1])
-        use_whisper = option_cols[0].checkbox(
-            "Cross-check with Whisper word timestamps", value=True,
-            help="Slower, but a word touching the edge is strong evidence of a mid-word cut.",
+        option_cols = st.columns([1, 1, 1, 1])
+        use_vad = option_cols[0].checkbox(
+            "Cross-check with Silero VAD", value=True,
+            help="Checks whether Silero VAD still hears speech at the clip edges.",
+            key="cut_checker_use_vad",
+        )
+        use_whisper = option_cols[1].checkbox(
+            "Cross-check with Whisper", value=True,
+            help="Slower, but a word touching the edge adds supporting evidence.",
             key="cut_checker_use_whisper",
         )
-        model_name = option_cols[1].selectbox(
+        model_name = option_cols[2].selectbox(
             "Whisper model", ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"], index=2,
             disabled=not use_whisper, key="cut_checker_model",
         )
-        language_label = option_cols[2].selectbox(
+        language_label = option_cols[3].selectbox(
             "Speech language", ["Arabic", "English", "Auto-detect"],
             disabled=not use_whisper, key="cut_checker_language",
             help="Auto-detection on very short clips can guess wrong; pick the language when you know it.",
@@ -391,7 +447,7 @@ def render_cut_checker():
     cfg = _settings_from_ui()
 
     if run and files:
-        st.session_state[STATE_KEY] = _run_checks(files, use_whisper, model_name, language)
+        st.session_state[STATE_KEY] = _run_checks(files, use_vad, use_whisper, model_name, language)
 
     raw = st.session_state.get(STATE_KEY)
     if raw and st.button("Clear loaded clips", key="cut_checker_clear"):
@@ -411,10 +467,10 @@ def render_cut_checker():
     metric_cols[2].metric("Review", counts["REVIEW"])
     metric_cols[3].metric("OK", counts["OK"])
     metric_cols[4].metric("Unreadable", counts["ERROR"])
-    if not any(r.get("used_whisper") for r in records):
+    if not any(r.get("used_vad") or r.get("used_whisper") for r in records):
         st.caption(
-            "These results use the acoustic check only (no Whisper words). "
-            "Tick the Whisper cross-check and re-run to add word-boundary evidence."
+            "These results use the acoustic check only (no Silero VAD or Whisper). "
+            "Tick Silero VAD or Whisper and re-run to add speech/word-boundary evidence."
         )
 
     filter_cols = st.columns([3, 1])

@@ -140,6 +140,8 @@ COHERE_MAX_NEW_TOKENS = 256
 GEMMA_ENGINE_TAG = "gemma-4-E2B-it-qat-q4_0-gguf"
 GEMMA_HF_MODEL = "google/gemma-4-E2B-it-qat-q4_0-gguf"
 GEMMA_MAX_AUDIO_SECONDS = 30
+GEMMA_CHUNK_TARGET_SECONDS = 28.0
+GEMMA_FORCED_CUT_OVERLAP_SECONDS = 0.5
 
 # Optional ASR comparison engines. Neither is called unless explicitly
 # enabled by the pipeline and configured with credentials in the environment.
@@ -421,7 +423,7 @@ def transcribe_whisper(
         beam_size=WHISPER_BEAM_SIZE,
         vad_filter=False,
         condition_on_previous_text=False,
-        word_timestamps=False,
+        word_timestamps=True,
     )
 
     text_parts = []         #creates an empty Python list ,  to collect the text from each segment that Whisper produces.
@@ -432,9 +434,19 @@ def transcribe_whisper(
 
     no_speech_values = []     #An empty list for collecting each segment's no_speech_prob value.
     compression_values = []   #An empty list for collecting each segment's compression_ratio value.
+    word_timestamps = []
 
     for segment in segments:
         text_parts.append(segment.text.strip())
+
+        for word in getattr(segment, "words", None) or []:
+            if word.start is None or word.end is None:
+                continue
+            word_timestamps.append({
+                "text": str(word.word or ""),
+                "start_sec": float(word.start),
+                "end_sec": float(word.end),
+            })
 
         duration = max(
             0.0,
@@ -478,6 +490,7 @@ def transcribe_whisper(
         "asr_a_compression_ratio": (
             max(compression_values) if compression_values else None
         ),
+        "whisper_word_timestamps": word_timestamps,
     }
 
 
@@ -734,18 +747,103 @@ def transcribe_cohere(
     }
 
 
-def transcribe_gemma4(wav_path: Path, language: str = "ar") -> Dict[str, Any]:
-    """Transcribe one short audio clip with Gemma 4 through llama.cpp CLI."""
-    wav_path = Path(wav_path)
-    if not wav_path.is_file():
-        raise FileNotFoundError(f"Gemma audio file not found: {wav_path}")
-    duration = float(sf.info(str(wav_path)).duration)
-    if duration > GEMMA_MAX_AUDIO_SECONDS:
-        raise ValueError(
-            f"Gemma 4 audio input is limited to {GEMMA_MAX_AUDIO_SECONDS} seconds; "
-            f"this segment is {duration:.1f} seconds."
-        )
+def _plan_gemma_chunks(
+    audio: np.ndarray,
+    sr: int,
+    max_chunk_sec: float = GEMMA_CHUNK_TARGET_SECONDS,
+    word_timestamps: Optional[List[Dict[str, Any]]] = None,
+) -> List[Tuple[float, float, bool]]:
+    """Split audio >30s into <=max_chunk_sec windows at pauses/word gaps.
 
+    Returns a list of ``(start_sec, end_sec, used_overlap)`` tuples. Clean
+    pause cuts use zero overlap so no words are duplicated for voting; forced
+    energy-valley cuts add a small overlap so boundary words are not clipped.
+    """
+    from src.segmenter import find_cut_point_details
+
+    mono = audio.mean(axis=1) if audio.ndim > 1 else audio
+    duration = len(mono) / float(sr)
+    if duration <= GEMMA_MAX_AUDIO_SECONDS:
+        return [(0.0, duration, False)]
+
+    chunks: List[Tuple[float, float, bool]] = []
+    current_sec = 0.0
+    prev_forced = False
+    while current_sec < duration - 1e-3:
+        remaining = duration - current_sec
+        if remaining <= max_chunk_sec:
+            chunks.append((current_sec, duration, prev_forced))
+            break
+
+        # Balance the split when 1 cut suffices so we don't leave a tiny tail.
+        if remaining <= 2.0 * max_chunk_sec:
+            ideal = remaining / 2.0
+            min_dur = max(5.0, min(ideal - 4.0, max_chunk_sec - 5.0))
+        else:
+            min_dur = 10.0
+
+        details = find_cut_point_details(
+            mono,
+            sr,
+            region_start_sec=0.0,
+            current_cut_sec=current_sec,
+            region_end_sec=duration,
+            min_segment_duration_sec=min_dur,
+            max_segment_duration_sec=max_chunk_sec,
+            strict_word_boundaries=False,
+            word_timestamps=word_timestamps,
+        )
+        cut_sec = float(details["cut_sec"])
+        if cut_sec <= current_sec + 1.0 or cut_sec - current_sec > max_chunk_sec:
+            cut_sec = min(duration, current_sec + max_chunk_sec)
+            status = "forced_midpoint"
+        else:
+            status = str(details.get("status") or "pause")
+
+        is_forced = status.startswith("forced_")
+        end_sec = min(
+            duration,
+            cut_sec + (GEMMA_FORCED_CUT_OVERLAP_SECONDS if is_forced else 0.0),
+        )
+        if end_sec - current_sec > GEMMA_MAX_AUDIO_SECONDS:
+            end_sec = min(duration, current_sec + GEMMA_MAX_AUDIO_SECONDS - 0.1)
+
+        chunks.append((current_sec, end_sec, prev_forced))
+        current_sec = cut_sec
+        prev_forced = is_forced
+
+    return chunks
+
+
+def _dedupe_boundary_overlap(
+    accumulated_tokens: List[str],
+    next_tokens: List[str],
+    language: str = "ar",
+    max_overlap: int = 4,
+) -> List[str]:
+    """Drop duplicated leading words when adjacent chunks overlapped."""
+    if not accumulated_tokens or not next_tokens:
+        return next_tokens
+    from src.normalizer import normalize_with_flags
+
+    norm_lang = "ar" if language == "auto" else language
+    tail_norm = [
+        normalize_with_flags(tok, language=norm_lang)[0]
+        for tok in accumulated_tokens[-max_overlap:]
+    ]
+    head_norm = [
+        normalize_with_flags(tok, language=norm_lang)[0]
+        for tok in next_tokens[:max_overlap]
+    ]
+    limit = min(len(tail_norm), len(head_norm))
+    for k in range(limit, 0, -1):
+        if tail_norm[-k:] == head_norm[:k] and all(tail_norm[-k:]):
+            return next_tokens[k:]
+    return next_tokens
+
+
+def _transcribe_gemma4_single_clip(wav_path: Path, language: str = "ar") -> str:
+    """Invoke llama.cpp CLI on a single <=30s audio clip and return text."""
     configured_cli = os.environ.get("LLAMA_CLI_PATH", "").strip()
     cli = configured_cli or shutil.which("llama-cli")
 
@@ -804,10 +902,57 @@ def transcribe_gemma4(wav_path: Path, language: str = "ar") -> Dict[str, Any]:
     transcript = " ".join(output.split()).strip()
     if not transcript:
         raise RuntimeError("Gemma 4 returned an empty transcript.")
+    return transcript
+
+
+def transcribe_gemma4(
+    wav_path: Path,
+    language: str = "ar",
+    word_timestamps: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Transcribe an audio clip with Gemma 4, chunking >30s audio at pauses."""
+    wav_path = Path(wav_path)
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"Gemma audio file not found: {wav_path}")
+    info = sf.info(str(wav_path))
+    duration = float(info.duration)
+    if duration <= GEMMA_MAX_AUDIO_SECONDS:
+        transcript = _transcribe_gemma4_single_clip(wav_path, language=language)
+        return {
+            "asr_c_engine": GEMMA_ENGINE_TAG,
+            "asr_c_text": transcript,
+            "asr_c_language": "ar" if language == "auto" else language,
+        }
+
+    import tempfile
+
+    audio, sr = sf.read(str(wav_path), dtype="float32")
+    chunks = _plan_gemma_chunks(audio, sr, word_timestamps=word_timestamps)
+    merged_tokens: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="gemma_chunks_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        for idx, (start_sec, end_sec, used_overlap) in enumerate(chunks):
+            start_sample = max(0, int(round(start_sec * sr)))
+            end_sample = min(len(audio), int(round(end_sec * sr)))
+            chunk_wav = tmp_path / f"chunk_{idx:03d}.wav"
+            sf.write(str(chunk_wav), audio[start_sample:end_sample], sr)
+            chunk_text = _transcribe_gemma4_single_clip(chunk_wav, language=language)
+            chunk_tokens = chunk_text.split()
+            if used_overlap:
+                chunk_tokens = _dedupe_boundary_overlap(
+                    merged_tokens, chunk_tokens, language=language
+                )
+            merged_tokens.extend(chunk_tokens)
+
+    transcript = " ".join(merged_tokens).strip()
+    if not transcript:
+        raise RuntimeError("Gemma 4 returned an empty transcript.")
     return {
         "asr_c_engine": GEMMA_ENGINE_TAG,
         "asr_c_text": transcript,
         "asr_c_language": "ar" if language == "auto" else language,
+        "asr_c_chunked": True,
+        "asr_c_chunk_count": len(chunks),
     }
 
 
@@ -828,7 +973,11 @@ def transcribe_video_c(
             continue
         sid = record.get("segment_id", "unknown")
         print(f"\n[Engine C · Gemma 4] {sid}")
-        result = transcribe_gemma4(find_segment_audio(video_id, record), language)
+        result = transcribe_gemma4(
+            find_segment_audio(video_id, record),
+            language,
+            word_timestamps=record.get("whisper_word_timestamps"),
+        )
         record.update(result)
         processed += 1
         save_records(path, records)
@@ -1166,6 +1315,19 @@ def transcribe_video(
             print(f"\n[Engine A] {segment_id}")
 
             result = transcribe_whisper(model, wav_path, language=language)
+            if record.get("whisper_word_timestamps"):
+                result.pop("whisper_word_timestamps", None)
+            elif result.get("whisper_word_timestamps"):
+                offset = float(record.get("start_sec") or 0.0)
+                if offset:
+                    result["whisper_word_timestamps"] = [
+                        {
+                            **word,
+                            "start_sec": float(word["start_sec"]) + offset,
+                            "end_sec": float(word["end_sec"]) + offset,
+                        }
+                        for word in result["whisper_word_timestamps"]
+                    ]
 
             record.update(result)  #adds the key-value pairs from result to record, replacing existing values with matching keys.
 

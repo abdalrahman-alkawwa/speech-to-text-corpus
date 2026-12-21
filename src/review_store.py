@@ -56,6 +56,8 @@ CSV_COLUMNS = [
     "speaker_reviewed_by",
     "gemma_msa_text",
     "gemma_msa_model",
+    "gemma_punctuated_text",
+    "gemma_punctuated_model",
     "final_transcript",
     "human_reviewed_by",
     "status",
@@ -65,6 +67,7 @@ CSV_COLUMNS = [
     "quality_checked_at",
     "automatic_status",
     "segment_id",
+    "source_file",
     "audio_file",
     "changed_by",
     "changed_at",
@@ -248,6 +251,7 @@ def ensure_csv(
         has_saved_human_work = bool(
             clean_text(previous.get("final_transcript"))
             or clean_text(previous.get("gemma_msa_text"))
+            or clean_text(previous.get("gemma_punctuated_text"))
             or clean_text(previous.get("changed_by"))
             or previous.get("review_status") in ("accepted", "corrected", "rejected")
         )
@@ -307,6 +311,8 @@ def ensure_csv(
             "speaker_reviewed_by": "",
             "gemma_msa_text": record.get("gemma_msa_text", ""),
             "gemma_msa_model": record.get("gemma_msa_model", ""),
+            "gemma_punctuated_text": record.get("gemma_punctuated_text", ""),
+            "gemma_punctuated_model": record.get("gemma_punctuated_model", ""),
             # The automatic transcript contains only words with a strict
             # majority of successful model outputs. A reviewer fills unresolved
             # gaps before accepting.
@@ -321,6 +327,7 @@ def ensure_csv(
             "quality_checked_at": "",
             "automatic_status": _corpus_status(record.get("vote_status")),
             "segment_id": sid,
+            "source_file": record.get("source_file") or segment.get("source_file", ""),
             "audio_file": record.get("audio_path") or segment.get("audio_path", ""),
             "changed_by": "",
             "changed_at": "",
@@ -384,6 +391,7 @@ def ensure_csv(
                 "model_F_engine",
                 "speaker_turns_json", "speaker_reviewed_by",
                 "changed_by", "changed_at", "change_log", "gemma_msa_text", "gemma_msa_model",
+                "gemma_punctuated_text", "gemma_punctuated_model",
                 "human_reviewed_by", "quality_check_status", "quality_checked_by",
                 "quality_checked_at",
             ):
@@ -493,6 +501,8 @@ def load_clips(
         # Start with supplementary transcript metadata.
         clip = dict(transcript)
         clip.update(segment)
+        if not clip.get("whisper_word_timestamps") and transcript.get("whisper_word_timestamps"):
+            clip["whisper_word_timestamps"] = transcript["whisper_word_timestamps"]
 
         # CSV is authoritative for review fields.
         clip.update(row)
@@ -583,6 +593,12 @@ def load_clips(
             clip["duration_sec"] = clip["end_sec"] - clip["start_sec"]
 
         audio_path = row.get("audio_file") or transcript.get("audio_path") or segment.get("audio_path")
+        clip["source_file"] = (
+            row.get("source_file")
+            or segment.get("source_file")
+            or transcript.get("source_file")
+            or ""
+        )
         clip["audio_path"] = audio_path
         clip["audio_abspath"] = (
             str(Path(root) / audio_path) if audio_path else None
@@ -604,6 +620,8 @@ def load_clips(
             audio_quality_flags, transcript_normalization_flags = _separate_flag_types(transcript)
             clip = dict(transcript)
             clip.update(segment)
+            if not clip.get("whisper_word_timestamps") and transcript.get("whisper_word_timestamps"):
+                clip["whisper_word_timestamps"] = transcript["whisper_word_timestamps"]
             start = segment.get("start_sec", transcript.get("start_sec", ""))
             end = segment.get("end_sec", transcript.get("end_sec", ""))
             audio_path = segment.get("audio_path") or transcript.get("audio_path")
@@ -755,6 +773,8 @@ def update_review(
                 if cleaned_final != clean_text(row.get("final_transcript")):
                     row["gemma_msa_text"] = ""
                     row["gemma_msa_model"] = ""
+                    row["gemma_punctuated_text"] = ""
+                    row["gemma_punctuated_model"] = ""
                 row["final_transcript"] = cleaned_final
             row["human_reviewed_by"] = (
                 reviewer if status in ("accepted", "corrected") else ""
@@ -866,28 +886,32 @@ def save_quality_check(
     raise KeyError(f"Segment {segment_id} was not found in {path.name}")
 
 
-def save_msa_mapping(
+def _save_gemma_segment_field(
     video_id: str,
     segment_id: str,
-    msa_text: str,
+    text_column: str,
+    model_column: str,
+    text_value: str,
     model_id: str,
+    empty_error: str,
     metadata_dir: Path = METADATA_DIR,
 ) -> None:
-    """Store an MSA suggestion for any saved segment, regardless of review status."""
-    if not clean_text(msa_text):
-        raise ValueError("Gemma returned an empty MSA suggestion; nothing was saved.")
+    """Persist a Gemma-generated text output on a segment row, creating one if untouched."""
+    cleaned = clean_text(text_value)
+    if not cleaned:
+        raise ValueError(empty_error)
     path = csv_path(video_id, metadata_dir)
-    rows = _read_csv(path)
+    rows = _read_csv(path) if path.exists() else []
     for row in rows:
         if row.get("segment_id") != segment_id:
             continue
-        row["gemma_msa_text"] = clean_text(msa_text) or ""
-        row["gemma_msa_model"] = model_id
+        row[text_column] = cleaned
+        row[model_column] = model_id
         _write_csv(path, rows)
         return
 
     # Untouched segments are intentionally omitted from the review CSV. Create
-    # a lightweight pending row so their MSA result still persists across CSV
+    # a lightweight pending row so their Gemma result still persists across CSV
     # refreshes without implying that transcript review was completed.
     transcripts_path = Path(metadata_dir) / f"{video_id}_transcripts.json"
     segments_path = Path(metadata_dir) / f"{video_id}_segments.json"
@@ -906,16 +930,57 @@ def save_msa_mapping(
         "end": end,
         "label": segment.get("region_label", transcript.get("region_label", "")),
         "segment_id": segment_id,
+        "source_file": segment.get("source_file") or transcript.get("source_file", ""),
         "audio_file": segment.get("audio_path", transcript.get("audio_path", "")),
         "status": "pending",
         "review_status": "pending",
         "automatic_status": "pending",
         "quality_check_status": "not_required",
-        "gemma_msa_text": clean_text(msa_text) or "",
-        "gemma_msa_model": model_id,
+        text_column: cleaned,
+        model_column: model_id,
     })
     rows.append(row)
     _write_csv(path, rows)
+
+
+def save_msa_mapping(
+    video_id: str,
+    segment_id: str,
+    msa_text: str,
+    model_id: str,
+    metadata_dir: Path = METADATA_DIR,
+) -> None:
+    """Store an MSA suggestion for any saved segment, regardless of review status."""
+    _save_gemma_segment_field(
+        video_id=video_id,
+        segment_id=segment_id,
+        text_column="gemma_msa_text",
+        model_column="gemma_msa_model",
+        text_value=msa_text,
+        model_id=model_id,
+        empty_error="Gemma returned an empty MSA suggestion; nothing was saved.",
+        metadata_dir=metadata_dir,
+    )
+
+
+def save_punctuation(
+    video_id: str,
+    segment_id: str,
+    punctuated_text: str,
+    model_id: str,
+    metadata_dir: Path = METADATA_DIR,
+) -> None:
+    """Store a punctuated transcript for any saved segment, regardless of review status."""
+    _save_gemma_segment_field(
+        video_id=video_id,
+        segment_id=segment_id,
+        text_column="gemma_punctuated_text",
+        model_column="gemma_punctuated_model",
+        text_value=punctuated_text,
+        model_id=model_id,
+        empty_error="Gemma returned an empty punctuated transcript; nothing was saved.",
+        metadata_dir=metadata_dir,
+    )
 
 
 def save_asr_results(

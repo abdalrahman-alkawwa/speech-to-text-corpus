@@ -606,6 +606,11 @@ def merge_frames_into_regions(
         return []
 
     frame_duration = frame_size / sr
+    # Treat uncertain frames as speech so no unchecked boundary separates them.
+    frame_labels = [
+        {**f, "label": "speech"} if f["label"] == "mixed" else f
+        for f in frame_labels
+    ]
 
     # First, group consecutive frames that have the same label.
     raw_regions = []
@@ -647,7 +652,7 @@ def merge_frames_into_regions(
         while index < len(regions) and len(regions) > 1:
             duration = regions[index]["end_sec"] - regions[index]["start_sec"]
 
-            if duration >= min_duration:
+            if duration >= min_duration or regions[index]["label"] == "speech":
                 index += 1
                 continue
 

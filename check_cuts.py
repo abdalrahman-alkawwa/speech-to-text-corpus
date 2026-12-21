@@ -22,6 +22,7 @@ def main() -> int:
     )
     ap.add_argument("--model", default="small", help="Whisper model name (default: small)")
     ap.add_argument("--language", default=None, help="Language code (e.g. ar, en); None = auto")
+    ap.add_argument("--no-vad", action="store_true", help="Disable Silero VAD edge check")
     ap.add_argument("--json", dest="json_out", help="Optional JSON report path")
     ap.add_argument("--csv", dest="csv_out", help="Optional CSV report path")
     args = ap.parse_args()
@@ -31,12 +32,21 @@ def main() -> int:
         print("No audio files found.", file=sys.stderr)
         return 1
 
+    vad = None
+    if not args.no_vad:
+        try:
+            vad = cc.EdgeVAD()
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: Silero VAD unavailable ({exc}); continuing without it.", file=sys.stderr)
+
     timer = None if args.asr == "none" else cc.WordTimer(args.asr, args.model, args.language)
     try:
-        records = [cc.check_file(f, timer=timer) for f in files]
+        records = [cc.check_file(f, timer=timer, vad=vad) for f in files]
     finally:
         if timer is not None:
             timer.release()
+        if vad is not None:
+            vad.release()
 
     for r in records:
         risk_str = "-" if r["risk"] is None else f"{r['risk']:.2f}"

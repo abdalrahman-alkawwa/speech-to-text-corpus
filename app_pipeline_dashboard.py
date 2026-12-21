@@ -32,6 +32,7 @@ from src import transcriber as asr_transcriber
 from src.pipeline import run_pipeline, run_segmented_pipeline
 from src.quick_transcribe_ui import render_quick_transcribe
 from src.cut_checker_ui import render_cut_checker
+from src.Repetitions import render_repetitions
 from src.snr_estimator import (
     EXPECTED_SAMPLE_RATE,
     FRAME_SIZE_SAMPLES,
@@ -1028,7 +1029,9 @@ def _render_pipeline():
                     with tempfile.TemporaryDirectory() as tmp:
                         upload_paths = []
                         for idx, up in enumerate(seg_uploads or []):
-                            target = Path(tmp) / f"{idx:05d}_{Path(up.name).name}"
+                            target_dir = Path(tmp) / f"{idx:05d}"
+                            target_dir.mkdir(parents=True, exist_ok=True)
+                            target = target_dir / Path(up.name).name
                             target.write_bytes(up.getvalue())
                             upload_paths.append(target)
                         result = run_segmented_pipeline(
@@ -2025,10 +2028,66 @@ def _gemma_best_transcript(clip, sources):
     return "", ""
 
 
+def _gemma_segment_text_controls(
+    *,
+    video_id: str,
+    clip_by_id: dict,
+    display_segment,
+    prefix: str,
+    title: str,
+    subtitle: str,
+    text_label: str,
+    text_placeholder: str,
+):
+    """Render shared segment/source/text controls for single-segment Gemma tools."""
+    st.subheader(title)
+    st.caption(subtitle)
+    segment_id = st.selectbox(
+        "Segment", list(clip_by_id), key=f"gemma_{prefix}_segment_{video_id}",
+        format_func=display_segment,
+    )
+    clip = clip_by_id[segment_id]
+    sources = _gemma_transcript_sources(clip)
+    source_options = ["Best available transcript", *sources]
+    source = st.selectbox(
+        "Transcript source", source_options,
+        key=f"gemma_{prefix}_source_{video_id}_{segment_id}",
+        help="Best available prefers a human-saved final transcript, then the word vote, then the first available model transcript.",
+    )
+    if source == "Best available transcript":
+        resolved_source, default_text = _gemma_best_transcript(clip, sources)
+    else:
+        resolved_source, default_text = source, sources[source]
+    text_input = st.text_area(
+        f"{text_label} · {resolved_source or 'no transcript available'}",
+        value=default_text,
+        height=150,
+        key=f"gemma_{prefix}_input_{video_id}_{segment_id}_{source}",
+        placeholder=text_placeholder,
+    )
+    return segment_id, clip, text_input
+
+
+def _render_gemma_saved_csv(rows: list, title: str, filename: str, download_label: str, key: str):
+    """Render an expander with a dataframe and CSV download for per-segment Gemma outputs."""
+    if not rows:
+        return
+    with st.expander(f"{title} ({len(rows)})"):
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+        st.download_button(
+            download_label, data=buf.getvalue().encode("utf-8-sig"),
+            file_name=filename, mime="text/csv", key=key,
+        )
+
+
 def _render_gemma_tools():
     st.title("Gemma tools")
     st.caption(
-        "Run MSA mapping or summarization independently on any selected segment. "
+        "Run MSA mapping, punctuation, or summarization independently on any selected segment. "
         "Transcript review status does not restrict these tools."
     )
     videos = _videos()
@@ -2065,32 +2124,17 @@ def _render_gemma_tools():
         f"{float(clip_by_id[sid].get('end_sec') or 0):.2f}s"
     )
 
-    msa_col, summary_col = st.columns(2, gap="large")
+    msa_col, punct_col, summary_col = st.columns(3, gap="large")
     with msa_col:
-        st.subheader("Dialect to MSA")
-        st.caption("Choose one segment and a transcript source. This does not run summarization.")
-        msa_segment_id = st.selectbox(
-            "Segment", list(clip_by_id), key=f"gemma_msa_segment_{video_id}",
-            format_func=display_segment,
-        )
-        msa_clip = clip_by_id[msa_segment_id]
-        msa_sources = _gemma_transcript_sources(msa_clip)
-        msa_source_options = ["Best available transcript", *msa_sources]
-        msa_source = st.selectbox(
-            "Transcript source", msa_source_options,
-            key=f"gemma_msa_source_{video_id}_{msa_segment_id}",
-            help="Best available prefers a human-saved final transcript, then the word vote, then the first available model transcript.",
-        )
-        if msa_source == "Best available transcript":
-            resolved_source, default_text = _gemma_best_transcript(msa_clip, msa_sources)
-        else:
-            resolved_source, default_text = msa_source, msa_sources[msa_source]
-        msa_input = st.text_area(
-            f"Text to map · {resolved_source or 'no transcript available'}",
-            value=default_text,
-            height=150,
-            key=f"gemma_msa_input_{video_id}_{msa_segment_id}_{msa_source}",
-            placeholder="Paste or enter a transcript to map to MSA.",
+        msa_segment_id, msa_clip, msa_input = _gemma_segment_text_controls(
+            video_id=video_id,
+            clip_by_id=clip_by_id,
+            display_segment=display_segment,
+            prefix="msa",
+            title="Dialect to MSA",
+            subtitle="Choose one segment and a transcript source. This does not run summarization.",
+            text_label="Text to map",
+            text_placeholder="Paste or enter a transcript to map to MSA.",
         )
         if msa_clip.get("gemma_msa_text"):
             st.markdown(f"**Saved MSA equivalent:** {html.escape(msa_clip['gemma_msa_text'])}")
@@ -2112,6 +2156,51 @@ def _render_gemma_tools():
                 st.markdown(f"**MSA equivalent:** {html.escape(msa_text)}")
             except Exception as exc:
                 st.error(f"Could not generate the MSA equivalent: {exc}")
+            finally:
+                if assistant is not None:
+                    assistant.unload_model(model)
+
+    with punct_col:
+        punct_segment_id, punct_clip, punct_input = _gemma_segment_text_controls(
+            video_id=video_id,
+            clip_by_id=clip_by_id,
+            display_segment=display_segment,
+            prefix="punct",
+            title="Punctuation",
+            subtitle="Choose one segment and a transcript source. Adds Arabic punctuation without changing words.",
+            text_label="Text to punctuate",
+            text_placeholder="Paste or enter a transcript to punctuate.",
+        )
+        strict_punct = st.checkbox(
+            "Strict word check",
+            value=False,
+            key=f"gemma_punct_strict_{video_id}_{punct_segment_id}",
+            help="Fail instead of keeping a chunk unpunctuated if Gemma alters any words.",
+        )
+        if punct_clip.get("gemma_punctuated_text"):
+            st.markdown(
+                f"**Saved punctuated transcript:** {html.escape(punct_clip['gemma_punctuated_text'])}"
+            )
+            if punct_clip.get("gemma_punctuated_model"):
+                st.caption(f"Model: {html.escape(punct_clip['gemma_punctuated_model'])}")
+        if st.button(
+            "Punctuate transcript", key=f"gemma_punct_run_{video_id}_{punct_segment_id}",
+            type="primary", disabled=not rs.clean_text(punct_input),
+        ):
+            processor = model = None
+            assistant = None
+            try:
+                from src import arabic_assistant as assistant
+                with st.spinner("Loading Gemma 4 and punctuating this transcript…"):
+                    processor, model, model_id = assistant.load_model()
+                    punct_text = assistant.add_punctuation(
+                        processor, model, punct_input, strict=strict_punct
+                    )
+                rs.save_punctuation(video_id, punct_segment_id, punct_text, model_id, META)
+                st.success(f"Punctuated transcript saved for {punct_segment_id}.")
+                st.markdown(f"**Punctuated transcript:** {html.escape(punct_text)}")
+            except Exception as exc:
+                st.error(f"Could not punctuate this transcript: {exc}")
             finally:
                 if assistant is not None:
                     assistant.unload_model(model)
@@ -2208,6 +2297,7 @@ def _render_gemma_tools():
     mapped_msa_rows = [
         {
             "Segment": clip["segment_id"],
+            "Source file": clip.get("source_file") or "",
             "Transcript": _gemma_best_transcript(
                 clip, _gemma_transcript_sources(clip)
             )[1],
@@ -2217,18 +2307,34 @@ def _render_gemma_tools():
         for clip in available_clips
         if rs.clean_text(clip.get("gemma_msa_text"))
     ]
-    if mapped_msa_rows:
-        with st.expander(f"Saved MSA mappings ({len(mapped_msa_rows)})"):
-            st.dataframe(pd.DataFrame(mapped_msa_rows), use_container_width=True, hide_index=True)
-            msa_csv = io.StringIO()
-            writer = csv.DictWriter(msa_csv, fieldnames=list(mapped_msa_rows[0]))
-            writer.writeheader()
-            writer.writerows(mapped_msa_rows)
-            st.download_button(
-                "Download MSA mappings CSV", data=msa_csv.getvalue().encode("utf-8-sig"),
-                file_name=f"{video_id}_msa_mappings.csv", mime="text/csv",
-                key=f"gemma_download_msa_{video_id}",
-            )
+    _render_gemma_saved_csv(
+        mapped_msa_rows,
+        title="Saved MSA mappings",
+        filename=f"{video_id}_msa_mappings.csv",
+        download_label="Download MSA mappings CSV",
+        key=f"gemma_download_msa_{video_id}",
+    )
+
+    punctuated_rows = [
+        {
+            "Segment": clip["segment_id"],
+            "Source file": clip.get("source_file") or "",
+            "Transcript": _gemma_best_transcript(
+                clip, _gemma_transcript_sources(clip)
+            )[1],
+            "Punctuated transcript": clip.get("gemma_punctuated_text") or "",
+            "Model": clip.get("gemma_punctuated_model") or "",
+        }
+        for clip in available_clips
+        if rs.clean_text(clip.get("gemma_punctuated_text"))
+    ]
+    _render_gemma_saved_csv(
+        punctuated_rows,
+        title="Saved punctuated transcripts",
+        filename=f"{video_id}_punctuated_transcripts.csv",
+        download_label="Download punctuated transcripts CSV",
+        key=f"gemma_download_punct_{video_id}",
+    )
 
     summary_path = META / f"{video_id}_gemma_summaries.json"
     if summary_path.exists():
@@ -2416,6 +2522,7 @@ def _render_segments():
         (f"Model D · {clip.get('asr_d_engine') or 'Gemini'}", clip.get("asr_d_language") or "ar", clip.get("asr_d_text")),
         (f"Model F · {clip.get('asr_f_engine') or 'Jais-ASR'}", clip.get("asr_f_language") or "EG", clip.get("asr_f_text")),
         ("Gemma · MSA suggestion", "ar", clip.get("gemma_msa_text")),
+        ("Gemma · Punctuated", "ar", clip.get("gemma_punctuated_text")),
         ("Final transcript", None, clip.get("final_transcript")),
     ]
     for offset in range(0, len(transcript_items), 4):
@@ -2452,6 +2559,7 @@ def _render_segments():
             "Model D · Gemini": item.get("asr_d_text"),
             "Model F · Jais-ASR": item.get("asr_f_text"),
             "Gemma · MSA": item.get("gemma_msa_text"),
+            "Gemma · Punctuated": item.get("gemma_punctuated_text"),
             "Final": item.get("final_transcript"),
         }
         for item in browse_clips
@@ -2659,6 +2767,7 @@ def _render_diarization():
     turn_rows = [
         {
             "segment_id": item["segment_id"],
+            "source_file": item.get("source_file") or "",
             "start": turn.get("start_sec"),
             "end": turn.get("end_sec"),
             "speaker_id": turn.get("speaker_id"),
@@ -3021,7 +3130,7 @@ with st.sidebar:
     st.caption("WORKSPACE NAVIGATION")
     page = st.radio(
         "Workspace",
-        ["Run pipeline", "Review and export", "Browse segments", "Speaker diarization", "Gemma tools", "Quick transcribe", "Audio analysis", "SNR check", "Cut checker"],
+        ["Run pipeline", "Review and export", "Browse segments", "Speaker diarization", "Gemma tools", "Quick transcribe", "Audio analysis", "SNR check", "Cut checker", "Repetitions"],
         key="workspace_page",
         label_visibility="collapsed",
     )
@@ -3051,5 +3160,7 @@ elif page == "SNR check":
     _render_snr_check()
 elif page == "Cut checker":
     render_cut_checker()
+elif page == "Repetitions":
+    render_repetitions(META)
 else:
     _render_analysis()

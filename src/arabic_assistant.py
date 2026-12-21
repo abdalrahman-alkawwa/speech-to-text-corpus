@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import string
 from typing import Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -233,6 +234,123 @@ def rewrite_to_msa(processor, model, text: str, dialect: Optional[str] = None) -
     max_new_tokens = min(1024, max(128, len(text) * 2))
     response = _generate(processor, model, prompt, max_new_tokens)
     return _extract_tagged(response, MSA_OPEN, MSA_CLOSE) or response.strip()
+
+
+# ---------------------------------------------------------------------------
+# Punctuation (ترقيم)
+# ---------------------------------------------------------------------------
+PUNCT_OPEN = "<مرقم>"
+PUNCT_CLOSE = "</مرقم>"
+PUNCT_CHUNK_CHARS = 1000  # keep prompt + chunk + output well inside num_ctx
+PUNCT_MIN_SPLIT_WORDS = 16  # below this, a failed chunk is not split further
+
+_PUNCT_TABLE = {
+    ord(ch): " " for ch in set(string.punctuation) | set("،؛؟«»…—–“”‘’٪")
+}
+
+PUNCT_SYSTEM = (
+    "أنت مدقق ترقيم. مهمتك إضافة علامات الترقيم فقط إلى نص منطوق مفرّغ آليًا "
+    "ولا يحتوي على ترقيم.\n"
+    "القواعد:\n"
+    "1. لا تغيّر أي كلمة، ولا تحذف، ولا تضف، ولا تعد ترتيب الكلمات. "
+    "لا تصحح الإملاء ولا تحوّل اللهجة إلى الفصحى.\n"
+    "2. استخدم العلامات العربية: الفاصلة «،» وعلامة الاستفهام «؟» "
+    "والفاصلة المنقوطة «؛» والنقطة «.» وعلامة التعجب «!».\n"
+    "3. ضع علامة استفهام بعد كل سؤال، ونقطة في نهاية كل جملة تامة، "
+    "وفاصلة بين الجمل المعطوفة والعبارات المتتابعة.\n"
+    "4. أبقِ الكلمات الإنجليزية والأرقام كما هي.\n"
+    "5. لا تضف تشكيلًا ولا أسطرًا جديدة ولا شرحًا.\n"
+    f"6. أخرج النص المرقّم فقط داخل الوسم {PUNCT_OPEN}{PUNCT_CLOSE}.\n\n"
+    "مثال:\n"
+    "<نص>يا سلام على الأكل ده تعالى كل معانا انت جاي ولا لأ</نص>\n"
+    f"{PUNCT_OPEN}يا سلام على الأكل ده! تعالى كل معانا. انت جاي ولا لأ؟{PUNCT_CLOSE}\n\n"
+    "مثال:\n"
+    "<نص>وش تبي تسوي بعد الدوام انا ابغى اروح السوق تبي تجي معي</نص>\n"
+    f"{PUNCT_OPEN}وش تبي تسوي بعد الدوام؟ انا ابغى اروح السوق، تبي تجي معي؟{PUNCT_CLOSE}\n\n"
+    "مثال:\n"
+    "<نص>هلق مش فاضي بدي خلص الشغل وبعدين منحكي شو رأيك</نص>\n"
+    f"{PUNCT_OPEN}هلق مش فاضي، بدي خلص الشغل وبعدين منحكي. شو رأيك؟{PUNCT_CLOSE}\n\n"
+    "مثال:\n"
+    "<نص>لازم نعمل meeting النهارده عشان نخلص الموضوع ده وبعدين نبعت الـ report</نص>\n"
+    f"{PUNCT_OPEN}لازم نعمل meeting النهارده عشان نخلص الموضوع ده، وبعدين نبعت الـ report.{PUNCT_CLOSE}"
+)
+
+
+def _words_only(text: str) -> List[str]:
+    """Words of `text` with all punctuation stripped (used for integrity checks)."""
+    return text.translate(_PUNCT_TABLE).split()
+
+
+def _chunk_words(text: str, limit: int) -> List[str]:
+    """Split text into word-aligned chunks of at most `limit` characters."""
+    chunks: List[str] = []
+    current: List[str] = []
+    size = 0
+    for word in text.split():
+        if current and size + len(word) + 1 > limit:
+            chunks.append(" ".join(current))
+            current, size = [], 0
+        current.append(word)
+        size += len(word) + 1
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def _punctuate_chunk(processor, model, text: str, strict: bool) -> str:
+    prompt = f"{PUNCT_SYSTEM}\n\n<نص>{text}</نص>\n{PUNCT_OPEN}"
+    response = _generate(
+        processor, model, prompt, min(1024, max(128, len(text) * 2))
+    )
+    result = " ".join(_extract_tagged(response, PUNCT_OPEN, PUNCT_CLOSE).split())
+
+    # Punctuation must never change the words. Compare word-for-word.
+    if result and _words_only(result) == _words_only(text):
+        return result
+
+    # The model altered, dropped or added words. Smaller pieces are easier for
+    # a small model, so split the chunk in half and try each half.
+    words = text.split()
+    if len(words) > PUNCT_MIN_SPLIT_WORDS:
+        mid = len(words) // 2
+        left = _punctuate_chunk(processor, model, " ".join(words[:mid]), strict)
+        right = _punctuate_chunk(processor, model, " ".join(words[mid:]), strict)
+        return f"{left} {right}"
+
+    message = "Gemma changed the words while punctuating; "
+    if strict:
+        raise RuntimeError(message + "nothing was saved.")
+    logger.warning(message + "keeping this piece unpunctuated: %r", text[:60])
+    return text
+
+
+def add_punctuation(processor, model, text: str, strict: bool = False) -> str:
+    """Add Arabic punctuation (، ؛ ؟ . !) to a transcript without changing words.
+
+    The output is checked word-for-word against the input. A piece that fails
+    the check is split and retried; if it still fails it is returned
+    unpunctuated (strict=False) or raises RuntimeError (strict=True).
+    """
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    return " ".join(
+        _punctuate_chunk(processor, model, chunk, strict)
+        for chunk in _chunk_words(text, PUNCT_CHUNK_CHARS)
+    )
+
+
+def punctuate_transcripts(
+    transcripts: List[Dict[str, str]], processor, model, strict: bool = False
+) -> List[Dict[str, str]]:
+    """Return copies of the transcripts with a new `punctuated_text` field.
+
+    The original `text` is left untouched so it stays the ground truth.
+    """
+    return [
+        {**item, "punctuated_text": add_punctuation(processor, model, item["text"], strict)}
+        for item in transcripts
+    ]
 
 
 def summarize_text(processor, model, text: str, max_new_tokens: int = 192) -> str:
