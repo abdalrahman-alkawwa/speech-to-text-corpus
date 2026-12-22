@@ -473,7 +473,7 @@ def pick_field(paths: Sequence[str], candidates: Sequence[str]) -> Optional[str]
     return None
 
 
-ID_CANDIDATES = ("segment_id", "clip_id", "id", "clip", "clip_name", "segment", "index", "_key", "name")
+ID_CANDIDATES = ("source_file", "original_file", "original_name", "segment_id", "clip_id", "id", "clip", "clip_name", "segment", "index", "_key", "name")
 START_CANDIDATES = ("start_sec", "start", "start_time", "begin", "t0")
 END_CANDIDATES = ("end_sec", "end", "end_time", "stop", "t1")
 AUDIO_CANDIDATES = ("audio_path", "audio_file", "clip_path", "path", "file", "wav", "audio")
@@ -509,6 +509,8 @@ def analyse_all(
                  if isinstance(flat.get(p), str) and flat[p].strip()}
         by_engine, merged = analyse_texts(texts, cfg)
         raw_id = flat.get(id_field) if id_field else None
+        if raw_id in (None, "") and id_field != "segment_id":
+            raw_id = flat.get("segment_id")
         audio = flat.get(audio_field) if audio_field else None
         reports.append(SegmentReport(
             seg_id=str(raw_id) if raw_id not in (None, "") else str(i + 1),

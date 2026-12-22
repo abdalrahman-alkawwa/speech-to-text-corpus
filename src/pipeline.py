@@ -347,12 +347,19 @@ def _run_post_segmentation_stages(
             )
             if run_jais_asr:
                 report_stage("Stage 7/9 · comparing segments with local Jais-ASR · EG")
-                transcriber.transcribe_video_jais_asr(
-                    video_id,
-                    limit=transcription_limit,
-                    force=False,
-                    language=transcription_language,
-                )
+                try:
+                    transcriber.transcribe_video_jais_asr(
+                        video_id,
+                        limit=transcription_limit,
+                        force=False,
+                        language=transcription_language,
+                    )
+                except Exception as exc:
+                    print(
+                        "[pipeline] Jais-ASR comparison failed; continuing with "
+                        f"saved model outputs. Details: {exc}"
+                    )
+                    report_stage("Stage 7/9 · Jais-ASR unavailable; continuing with saved model outputs")
             if run_gemma_asr:
                 report_stage("Stage 7/9 · transcribing selected segments with optional Gemma 4 audio ASR")
                 transcriber.transcribe_video_c(

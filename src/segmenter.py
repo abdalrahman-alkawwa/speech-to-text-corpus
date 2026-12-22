@@ -171,6 +171,7 @@ def _find_pause_cut_in_window(
     target_time: float,
     min_segment_duration_sec: float = MIN_SEGMENT_DURATION_SEC,
     word_timestamps: Optional[List[Dict[str, Any]]] = None,
+    allow_word_overlap: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Find the best qualifying pause inside one search window.
 
@@ -215,14 +216,17 @@ def _find_pause_cut_in_window(
         # makes the pause nearest target_time receive the higher score.
         return (run[1] - run[0], -abs(centre_t - target_time))
 
-    runs = [
-        r for r in runs
-        if not _cut_splits_word(
-            win_start + 0.5 * (r[0] + r[1]) * frame_sec, word_timestamps or []
-        )
-    ]
-    if not runs:
-        return None
+    if word_timestamps:
+        non_splitting = [
+            r for r in runs
+            if not _cut_splits_word(
+                win_start + 0.5 * (r[0] + r[1]) * frame_sec, word_timestamps
+            )
+        ]
+        if non_splitting:
+            runs = non_splitting
+        elif not allow_word_overlap:
+            return None
     lo, hi = max(runs, key=score)
     # Average the ORIGINAL frame energies across the winning pause.
     mean_db = float(np.mean(energy[lo:hi]))
@@ -570,11 +574,54 @@ def find_cut_point_details(
             ),
         )
 
-    # If timestamp alignments were supplied but no safe word boundary fit the
-    # preferred range, do not return a pause known to split a word. Strict mode
-    # below keeps this remainder whole and sends it for manual review.
-    # With strict boundaries and no usable alignment, keep the remainder whole.
-    # This avoids an unverified internal cut and flags the over-range segment.
+    # If timestamp alignments overlapped every pause in range (common when
+    # Whisper stretches a word's start_sec across the preceding silence),
+    # fall back to genuine acoustic pauses in the preferred range before
+    # letting the segment exceed max_segment_duration_sec.
+    if not candidates and speech_db is not None:
+        threshold = speech_db - PAUSE_DEPTH_DB
+        target_time = current_cut_sec + 0.5 * (
+            primary_window[0] + primary_window[1]
+        )
+        full_range_window = (min_segment_duration_sec, max_segment_duration_sec)
+        for window_sec in (primary_window, wide_window, full_range_window):
+            pause_details = _find_pause_cut_in_window(
+                word_timestamps=word_timestamps,
+                allow_word_overlap=True,
+                audio=audio,
+                sr=sr,
+                current_cut_sec=current_cut_sec,
+                region_end_sec=region_end_sec,
+                window_sec=window_sec,
+                frame_sec=frame_sec,
+                min_frames=min_frames,
+                threshold=threshold,
+                target_time=target_time,
+                min_segment_duration_sec=min_segment_duration_sec,
+            )
+            if pause_details is not None:
+                pause_details["pause_depth_db"] = (
+                    speech_db - pause_details["cut_energy_db"]
+                )
+                pause_details["acoustic_depth_db"] = pause_details["pause_depth_db"]
+                pause_details["alignment_confidence"] = 0.0
+                if (pause_details.get("acoustic_depth_db") or 0.0) >= MIN_CUT_DEPTH_DB:
+                    candidates.append(pause_details)
+
+        if candidates:
+            return max(
+                candidates,
+                key=lambda candidate: _cut_candidate_score(
+                    candidate,
+                    target_time,
+                    current_cut_sec + min_segment_duration_sec,
+                    min(current_cut_sec + max_segment_duration_sec,
+                        region_end_sec - min_segment_duration_sec),
+                ),
+            )
+
+    # With strict boundaries and no usable pause in range, search forward for
+    # the next genuine acoustic pause rather than keeping a minute-long clip.
     if strict_word_boundaries and speech_db is not None:
         offset = max_segment_duration_sec
         while offset < remaining_sec:
@@ -587,6 +634,7 @@ def find_cut_point_details(
                 target_time=current_cut_sec + offset,
                 min_segment_duration_sec=min_segment_duration_sec,
                 word_timestamps=word_timestamps,
+                allow_word_overlap=True,
             )
             if later is not None:
                 later["status"] = "flagged_manual_review"  # over-length clip

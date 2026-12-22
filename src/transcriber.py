@@ -1177,6 +1177,7 @@ def transcribe_video_jais_asr(
         video_id, "f", "Engine F · local Jais-ASR Egyptian Arabic",
         lambda path: transcribe_jais_asr_api(path, language="EG" if language == "auto" else language),
         limit=limit, force=force,
+        continue_on_error=True,
     )
 
 

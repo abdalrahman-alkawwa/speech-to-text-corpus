@@ -1408,12 +1408,15 @@ def _render_review():
     )
     audio_source = _source_wav(video_id)
     if audio_source:
-        source_duration = sf.info(str(audio_source)).duration
+        source_duration = float(sf.info(str(audio_source)).duration)
+        # Segment end_sec can be rounded slightly above the exact WAV duration (e.g. 316.459 vs 316.4586875).
+        st.session_state[start_key] = min(max(float(st.session_state[start_key]), 0.0), source_duration)
+        st.session_state[end_key] = min(max(float(st.session_state[end_key]), 0.0), source_duration)
         bounds = st.columns(2)
         with bounds[0]:
-            st.number_input("Start (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=start_key, disabled=review_route != "Transcript issues")
+            st.number_input("Start (seconds)", min_value=0.0, max_value=source_duration, step=0.05, key=start_key, disabled=review_route != "Transcript issues")
         with bounds[1]:
-            st.number_input("End (seconds)", min_value=0.0, max_value=float(source_duration), step=0.05, key=end_key, disabled=review_route != "Transcript issues")
+            st.number_input("End (seconds)", min_value=0.0, max_value=source_duration, step=0.05, key=end_key, disabled=review_route != "Transcript issues")
         if st.session_state[end_key] > st.session_state[start_key]:
             payload = _audio_bytes(audio_source, st.session_state[start_key], st.session_state[end_key])
             if payload:

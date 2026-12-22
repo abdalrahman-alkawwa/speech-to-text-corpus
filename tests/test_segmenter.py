@@ -10,6 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import numpy as np
 import soundfile as sf
 from src.audio_extractor import validate_audio
 from src.classifier import (
@@ -18,7 +19,7 @@ from src.classifier import (
     classify_frames,
     merge_frames_into_regions
 )
-from src.segmenter import export_segments, SEGMENTS_DIR
+from src.segmenter import export_segments, segment_speech_region, SEGMENTS_DIR
 
 
 def test_segmenter():
@@ -69,6 +70,42 @@ def test_segmenter():
     print("\n=========================================")
     print(" ALL SEGMENTATION TESTS PASSED!          ")
     print("=========================================")
+
+
+def test_segmenter_falls_back_to_acoustic_pause_when_whisper_overlaps_pauses():
+    """Whisper DTW alignment often stretches a word's start_sec across the
+    preceding silence; real acoustic pauses in [min, max] must still be used."""
+    sr = 16000
+    total_sec = 45.0
+    t = np.arange(int(total_sec * sr), dtype=np.float32) / sr
+    audio = (0.1 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    # Insert 0.8s silent pauses at 14.5-15.3s and 29.5-30.3s
+    for p_start, p_end in [(14.5, 15.3), (29.5, 30.3)]:
+        audio[int(p_start * sr):int(p_end * sr)] = 0.0
+
+    region = {"start_sec": 0.0, "end_sec": total_sec, "label": "speech", "confidence": 0.95}
+    # Simulate Whisper stretching post-pause word timestamps across every pause
+    word_timestamps = [
+        {"text": "w1", "start_sec": 0.0, "end_sec": 14.4, "probability": 0.9},
+        {"text": "w2", "start_sec": 14.4, "end_sec": 16.0, "probability": 0.9},
+        {"text": "w3", "start_sec": 16.0, "end_sec": 29.4, "probability": 0.9},
+        {"text": "w4", "start_sec": 29.4, "end_sec": 31.0, "probability": 0.9},
+        {"text": "w5", "start_sec": 31.0, "end_sec": total_sec, "probability": 0.9},
+    ]
+
+    segs = segment_speech_region(
+        audio,
+        sr,
+        region,
+        min_segment_duration_sec=10.0,
+        max_segment_duration_sec=20.0,
+        strict_word_boundaries=True,
+        word_timestamps=word_timestamps,
+    )
+    assert len(segs) == 3, f"Expected 3 segments, got {len(segs)}: {segs}"
+    for s in segs:
+        assert 10.0 <= s["duration_sec"] <= 20.5, f"Out-of-range segment: {s}"
 
 
 if __name__ == "__main__":

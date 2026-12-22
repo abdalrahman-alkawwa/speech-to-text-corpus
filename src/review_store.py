@@ -256,11 +256,19 @@ def ensure_csv(
             or previous.get("review_status") in ("accepted", "corrected", "rejected")
         )
 
+        has_quality_flags = bool(audio_quality_flags)
+
         # Segmentation can produce many more clips than the user selects for
         # transcription. Keep those untouched clips out of review/export until
-        # at least one engine has supplied text. Retain rows with prior human
-        # work so refreshing the CSV never discards an annotation.
-        if not has_model_transcript and not has_speaker_turns and not has_saved_human_work:
+        # at least one engine has supplied text, speaker turns, quality flags,
+        # or saved human work. Retain rows with prior human work so refreshing
+        # the CSV never discards an annotation.
+        if (
+            not has_model_transcript
+            and not has_speaker_turns
+            and not has_saved_human_work
+            and not has_quality_flags
+        ):
             continue
 
         segment = segment_by_id.get(sid, {})

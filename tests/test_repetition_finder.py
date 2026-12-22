@@ -110,6 +110,34 @@ class TestRepetitionFinder(unittest.TestCase):
         self.assertEqual(summ["by_category"]["phrase_repeat"]["instances"], 1)
         self.assertEqual(summ["by_category"]["hesitation"]["instances"], 1)
 
+    def test_prefers_original_source_file_over_assigned_segment_id(self):
+        segments = [
+            {
+                "segment_id": "seg_abc_000001",
+                "source_file": "orig_clip_017.wav",
+                "asr_a_text": "اممم الكورة الكورة",
+            },
+            {
+                "segment_id": "seg_abc_000002",
+                "source_file": None,
+                "asr_a_text": "بفكررر",
+            },
+        ]
+        paths = rf.string_fields(segments)
+        id_field = rf.pick_field(paths, rf.ID_CANDIDATES)
+        self.assertEqual(id_field, "source_file")
+
+        reports = rf.analyse_all(segments, text_fields=["asr_a_text"], id_field=id_field)
+        self.assertEqual([r.seg_id for r in reports], ["orig_clip_017.wav", "seg_abc_000002"])
+
+        find_csv = rf.findings_csv_bytes(reports).decode("utf-8-sig")
+        seg_csv = rf.segments_csv_bytes(reports).decode("utf-8-sig")
+        self.assertIn("orig_clip_017.wav", find_csv)
+        self.assertNotIn("seg_abc_000001", find_csv)
+        self.assertIn("orig_clip_017.wav", seg_csv)
+        self.assertNotIn("seg_abc_000001", seg_csv)
+        self.assertIn("seg_abc_000002", seg_csv)
+
     def test_repetitions_page_imports_cleanly(self):
         from src import Repetitions  # noqa: F401
 
