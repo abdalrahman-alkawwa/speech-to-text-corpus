@@ -87,10 +87,38 @@ def _release_models(timer: Optional[cc.WordTimer], vad: Optional[cc.EdgeVAD] = N
 # --------------------------------------------------------------------------- #
 # Running the check
 # --------------------------------------------------------------------------- #
-def _run_checks(files, use_vad: bool, use_whisper: bool, model_name: str, language: Optional[str]):
-    """Decode every upload and (optionally) run Silero VAD + Whisper word times."""
+def _resolve_local_files(local_inputs: List[str]) -> List[Path]:
+    """Validate and expand local file/folder paths into an ordered, deduplicated list of audio files."""
+    missing = [
+        item for item in local_inputs
+        if not Path(item).expanduser().exists()
+    ]
+    if missing:
+        raise FileNotFoundError(f"Path not found: {missing[0]}")
+    collected = cc.collect_files(local_inputs)
+    if not collected:
+        raise ValueError("No supported audio files were found in the specified path(s).")
+    return collected
+
+
+def _run_checks(
+    files,
+    local_files: Optional[List[Path]],
+    use_vad: bool,
+    use_whisper: bool,
+    model_name: str,
+    language: Optional[str],
+):
+    """Decode every upload and local clip and (optionally) run Silero VAD + Whisper word times."""
+    items: List[Dict[str, Any]] = [
+        {"name": upload.name, "upload": upload, "local_path": None}
+        for upload in (files or [])
+    ] + [
+        {"name": path.name, "upload": None, "local_path": path}
+        for path in (local_files or [])
+    ]
     raw: List[Dict[str, Any]] = []
-    with st.status("Checking uploaded clips…", expanded=True) as status:
+    with st.status("Checking audio clips…", expanded=True) as status:
         vad = None
         if use_vad:
             status.write("Loading Silero VAD…")
@@ -114,11 +142,14 @@ def _run_checks(files, use_vad: bool, use_whisper: bool, model_name: str, langua
         progress = st.progress(0.0)
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                for index, upload in enumerate(files, start=1):
-                    status.write(f"{index}/{len(files)} · {upload.name}")
-                    path = Path(tmp) / f"{index:05d}_{Path(upload.name).name}"
-                    path.write_bytes(upload.getvalue())
-                    entry: Dict[str, Any] = {"name": upload.name, "notes": []}
+                for index, item in enumerate(items, start=1):
+                    status.write(f"{index}/{len(items)} · {item['name']}")
+                    if item["upload"] is not None:
+                        path = Path(tmp) / f"{index:05d}_{Path(item['name']).name}"
+                        path.write_bytes(item["upload"].getvalue())
+                    else:
+                        path = item["local_path"]
+                    entry: Dict[str, Any] = {"name": item["name"], "notes": []}
                     try:
                         entry["audio"], entry["sr"] = cc.load_audio(path)
                         entry["vad_probs"] = None
@@ -142,7 +173,7 @@ def _run_checks(files, use_vad: bool, use_whisper: bool, model_name: str, langua
                     except Exception as exc:  # noqa: BLE001
                         entry["error"] = str(exc)
                     raw.append(entry)
-                    progress.progress(index / len(files))
+                    progress.progress(index / len(items))
         finally:
             _release_models(timer, vad)
             del timer, vad
@@ -418,6 +449,18 @@ def render_cut_checker():
             key="cut_checker_files",
             help="WAV and FLAC always work; MP3/M4A and other formats may need ffmpeg.",
         )
+        paths_text = st.text_area(
+            "Or enter local clip / folder paths (one per line)",
+            height=80,
+            placeholder="C:\\Data\\segments\\clip_001.wav\nC:\\Data\\segments\\",
+            key="cut_checker_paths",
+            help="All audio files in listed folders will be included.",
+        )
+        local_inputs = [
+            line.strip().strip('"').strip("'")
+            for line in (paths_text or "").splitlines()
+            if line.strip()
+        ]
         option_cols = st.columns([1, 1, 1, 1])
         use_vad = option_cols[0].checkbox(
             "Cross-check with Silero VAD", value=True,
@@ -440,14 +483,26 @@ def render_cut_checker():
         )
         language = {"Arabic": "ar", "English": "en", "Auto-detect": None}[language_label]
         run = st.button(
-            "Check cuts", type="primary", disabled=not files,
+            "Check cuts", type="primary", disabled=not (files or local_inputs),
             key="cut_checker_run", use_container_width=True,
         )
 
     cfg = _settings_from_ui()
 
-    if run and files:
-        st.session_state[STATE_KEY] = _run_checks(files, use_vad, use_whisper, model_name, language)
+    if run and (files or local_inputs):
+        local_files: List[Path] = []
+        if local_inputs:
+            try:
+                local_files = _resolve_local_files(local_inputs)
+            except (FileNotFoundError, ValueError) as exc:
+                st.error(str(exc))
+                local_files = []
+                if not files:
+                    return
+        if files or local_files:
+            st.session_state[STATE_KEY] = _run_checks(
+                files, local_files, use_vad, use_whisper, model_name, language
+            )
 
     raw = st.session_state.get(STATE_KEY)
     if raw and st.button("Clear loaded clips", key="cut_checker_clear"):
@@ -455,7 +510,7 @@ def render_cut_checker():
         st.session_state.pop("cut_checker_selected", None)
         st.rerun()
     if not raw:
-        st.info("Upload one or more clips, then press **Check cuts**.")
+        st.info("Upload one or more clips or enter a local clip/folder path, then press **Check cuts**.")
         return
 
     records = _score(raw, cfg)

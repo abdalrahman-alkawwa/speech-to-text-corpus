@@ -67,7 +67,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import soundfile as sf
@@ -641,14 +641,25 @@ def check_file(
     return analyse_audio(audio, sr, str(path), words, cfg, notes, vad)
 
 
-def collect_files(inputs: Iterable[str]) -> List[Path]:
+def collect_files(inputs: Iterable[Union[str, Path]]) -> List[Path]:
     files: List[Path] = []
+    seen: set[str] = set()
     for item in inputs:
-        p = Path(item)
+        p = Path(str(item).strip().strip('"').strip("'")).expanduser()
         if p.is_dir():
-            files.extend(sorted(f for f in p.rglob("*") if f.suffix.lower() in AUDIO_EXTS))
+            candidates = sorted(
+                f for f in p.rglob("*")
+                if f.is_file() and f.suffix.lower() in AUDIO_EXTS
+            )
         elif p.is_file():
-            files.append(p)
+            candidates = [p]
+        else:
+            candidates = []
+        for f in candidates:
+            key = str(f.resolve())
+            if key not in seen:
+                seen.add(key)
+                files.append(f)
     return files
 
 
@@ -656,7 +667,7 @@ def collect_files(inputs: Iterable[str]) -> List[Path]:
 # Reports
 # --------------------------------------------------------------------------- #
 CSV_COLUMNS = [
-    "file", "verdict", "risk", "duration_sec", "speech_level_db", "noise_floor_db",
+    "file", "verdict", "flagged_sides", "risk", "duration_sec", "speech_level_db", "noise_floor_db",
     "contrast_db", "acoustic_confidence", "low_contrast", "used_vad", "used_whisper",
     "start_risk", "start_acoustic_risk", "start_vad_risk", "start_whisper_risk",
     "start_depth_db", "start_rel_depth", "start_trend_db", "start_click_db",
@@ -685,6 +696,7 @@ def to_csv_bytes(records: List[Dict[str, Any]]) -> bytes:
     writer.writeheader()
     for rec in records:
         row = public(rec)
+        row["flagged_sides"] = ",".join(row.get("flagged_sides") or [])
         row["reasons"] = " | ".join(row.get("reasons") or [])
         writer.writerow(row)
     return buf.getvalue().encode("utf-8-sig")

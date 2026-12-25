@@ -29,8 +29,9 @@ from scipy.signal import spectrogram
 
 from src import review_store as rs
 from src import transcriber as asr_transcriber
-from src.pipeline import run_pipeline, run_segmented_pipeline
+from src.pipeline import collect_segment_files, run_pipeline, run_segmented_pipeline
 from src.quick_transcribe_ui import render_quick_transcribe
+from src.cut_checker import load_audio as load_cut_audio
 from src.cut_checker_ui import render_cut_checker
 from src.Repetitions import render_repetitions
 from src.snr_estimator import (
@@ -2974,6 +2975,18 @@ def _decode_upload(payload: bytes):
     return prepare_audio(data, native_sr), int(native_sr), int(channels)
 
 
+@st.cache_data(show_spinner=False)
+def _decode_local_audio(path_str: str, mtime_ns: int):
+    """Decode a local audio file to 16 kHz mono float64, falling back to ffmpeg if needed."""
+    try:
+        data, native_sr = sf.read(path_str, dtype="float64", always_2d=False)
+        channels = 1 if data.ndim == 1 else data.shape[1]
+        return prepare_audio(data, native_sr), int(native_sr), int(channels)
+    except RuntimeError:
+        data, native_sr = load_cut_audio(Path(path_str))
+        return prepare_audio(data, native_sr), int(native_sr), 1
+
+
 def _snr_profile_figure(audio, noise_power):
     """Frame energy (dB) over time, with the noise floor and active-speech frames marked."""
     powers, floor, active = frame_energy_profile(audio, noise_power=noise_power)
@@ -3021,6 +3034,13 @@ def _render_snr_check():
             "Audio clips", type=SNR_UPLOAD_TYPES, accept_multiple_files=True,
             key="snr_check_files", label_visibility="collapsed",
         )
+        paths_text = st.text_area(
+            "Or enter local clip / folder paths (one per line)",
+            height=80,
+            placeholder="C:\\Data\\segments\\clip_001.wav\nC:\\Data\\segments\\",
+            key="snr_check_paths",
+            help="All audio files in listed folders will be included.",
+        )
         with st.expander("Noise reference (optional)"):
             st.caption(
                 "The pipeline measures the noise floor from the recording's silence regions. "
@@ -3042,9 +3062,23 @@ def _render_snr_check():
             unsafe_allow_html=True,
         )
 
-    if not uploads:
-        st.info("Upload one or more clips to see their SNR.")
+    local_inputs = [
+        line.strip().strip('"').strip("'")
+        for line in (paths_text or "").splitlines()
+        if line.strip()
+    ]
+    if not uploads and not local_inputs:
+        st.info("Upload one or more clips or enter a local clip/folder path to see their SNR.")
         return
+
+    local_files = []
+    if local_inputs:
+        try:
+            local_files = collect_segment_files(local_inputs)
+        except (FileNotFoundError, ValueError) as exc:
+            st.error(str(exc))
+            if not uploads:
+                return
 
     noise_power = None
     noise_ref = None
@@ -3062,17 +3096,32 @@ def _render_snr_check():
         noise_power = float(np.mean(noise_audio ** 2))
         noise_ref = "uploaded_noise_clip"
 
+    items = [
+        {"name": upload.name, "upload": upload, "local_path": None}
+        for upload in (uploads or [])
+    ] + [
+        {"name": path.name, "upload": None, "local_path": path}
+        for path in local_files
+    ]
+
     rows, details = [], []
-    for upload in uploads:
+    for item in items:
+        name = item["name"]
         try:
-            audio, native_sr, channels = _decode_upload(upload.getvalue())
-        except (RuntimeError, ValueError) as exc:
-            st.error(f"Could not read {upload.name}: {str(exc).rstrip('.')}. If this is an MP3, it needs libsndfile 1.1 or newer; converting to WAV always works.")
+            if item["upload"] is not None:
+                audio, native_sr, channels = _decode_upload(item["upload"].getvalue())
+            else:
+                local_path = item["local_path"]
+                audio, native_sr, channels = _decode_local_audio(
+                    str(local_path), local_path.stat().st_mtime_ns
+                )
+        except (RuntimeError, ValueError, OSError) as exc:
+            st.error(f"Could not read {name}: {str(exc).rstrip('.')}. If this is an MP3, it needs libsndfile 1.1 or newer (or ffmpeg for local files); converting to WAV always works.")
             continue
         if audio.size == 0:
-            st.error(f"{upload.name} contains no audio.")
+            st.error(f"{name} contains no audio.")
             continue
-        record = estimate_snr_for_audio(audio, noise_power=noise_power, name=upload.name, noise_ref=noise_ref)
+        record = estimate_snr_for_audio(audio, noise_power=noise_power, name=name, noise_ref=noise_ref)
         wada, seg = record["snr_wada_db"], record["snr_segmental_db"]
         notes = []
         if wada is None:
@@ -3089,7 +3138,7 @@ def _render_snr_check():
             "notes": "; ".join(notes),
         })
         rows.append(record)
-        details.append((upload, audio, record, notes))
+        details.append((item, audio, record, notes))
 
     if not rows:
         return
@@ -3111,8 +3160,8 @@ def _render_snr_check():
     )
 
     st.markdown('<div class="cs-section-head"><h3>Per-clip detail</h3><span>Frame energy over time</span></div>', unsafe_allow_html=True)
-    for index, (upload, audio, record, notes) in enumerate(details):
-        with st.expander(upload.name, expanded=len(details) == 1):
+    for index, (item, audio, record, notes) in enumerate(details):
+        with st.expander(item["name"], expanded=len(details) == 1):
             metrics = st.columns(3)
             wada, seg = record["snr_wada_db"], record["snr_segmental_db"]
             metrics[0].metric("WADA SNR", "n/a" if wada is None else f"{wada:.2f} dB")
@@ -3120,7 +3169,10 @@ def _render_snr_check():
             metrics[2].metric("Duration", f"{record['duration_sec']:.2f} s")
             for note in notes:
                 st.warning(note[0].upper() + note[1:])
-            st.audio(upload.getvalue(), format=upload.type or "audio/wav")
+            if item["upload"] is not None:
+                st.audio(item["upload"].getvalue(), format=item["upload"].type or "audio/wav")
+            else:
+                st.audio(str(item["local_path"]))
             figure = _snr_profile_figure(audio, noise_power)
             if figure is None:
                 st.caption("Clip is shorter than one 50 ms frame, so there is no energy profile to plot.")
