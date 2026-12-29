@@ -105,15 +105,16 @@ def _load_segments(metadata_dir: Path) -> Optional[List[Dict[str, Any]]]:
         return segments or None
 
     files = st.file_uploader(
-        "Transcript files: JSON, JSONL or CSV with one entry per segment",
-        type=["json", "jsonl", "csv"],
+        "Transcript files: JSON, JSONL, CSV or TXT (one segment per .txt file)",
+        type=["json", "jsonl", "csv", "txt"],
         accept_multiple_files=True,
         key="rep_file_uploader",
     )
     if not files:
         st.info(
-            "Upload one or more files to begin. Each segment should carry one text "
-            "field per engine (e.g. asr_a_text, asr_b_text, asr_c_text, asr_d_text, asr_f_text)."
+            "Upload one or more files to begin. JSON/JSONL/CSV segments can carry one text "
+            "field per engine (e.g. asr_a_text, asr_b_text, ...), or upload plain .txt files "
+            "(one segment transcript per file)."
         )
         return None
     for f in files:

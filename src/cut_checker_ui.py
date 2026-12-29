@@ -101,6 +101,24 @@ def _resolve_local_files(local_inputs: List[str]) -> List[Path]:
     return collected
 
 
+def _score_entry(entry: Dict[str, Any], cfg: cc.CutSettings) -> Dict[str, Any]:
+    """Score a single decoded clip entry (or return a resumed record as-is)."""
+    if entry.get("resumed_record") is not None:
+        return entry["resumed_record"]
+    if entry.get("error"):
+        return {
+            "file": entry["name"], "verdict": "ERROR", "risk": None,
+            "reasons": [entry["error"]], "_words": [],
+        }
+    rec = cc.analyse_audio(
+        entry["audio"], entry["sr"], entry["name"],
+        entry.get("words"), cfg, entry.get("notes"),
+        vad_probs=entry.get("vad_probs"),
+    )
+    rec["_audio"], rec["_sr"] = entry["audio"], entry["sr"]
+    return rec
+
+
 def _run_checks(
     files,
     local_files: Optional[List[Path]],
@@ -108,97 +126,127 @@ def _run_checks(
     use_whisper: bool,
     model_name: str,
     language: Optional[str],
+    cfg: cc.CutSettings,
+    progress_csv: Optional[Path] = None,
+    resume: bool = True,
 ):
-    """Decode every upload and local clip and (optionally) run Silero VAD + Whisper word times."""
+    """Decode every upload and local clip, run optional VAD/Whisper, and stream progress to CSV."""
     items: List[Dict[str, Any]] = [
         {"name": upload.name, "upload": upload, "local_path": None}
         for upload in (files or [])
     ] + [
-        {"name": path.name, "upload": None, "local_path": path}
+        {"name": str(path.resolve()), "upload": None, "local_path": path}
         for path in (local_files or [])
     ]
     raw: List[Dict[str, Any]] = []
+    pending_items: List[Dict[str, Any]] = []
+    skipped_count = 0
+
+    if progress_csv is not None and resume and progress_csv.is_file():
+        existing_records = cc.load_csv_records(progress_csv)
+        judged_by_path: Dict[str, Dict[str, Any]] = {}
+        for rec in existing_records:
+            raw_file = rec.get("file") or ""
+            p = Path(raw_file).expanduser()
+            key = str(p.resolve() if p.is_absolute() else (progress_csv.parent / p).resolve())
+            judged_by_path[key] = rec
+        for item in items:
+            if item["local_path"] is not None:
+                key = str(item["local_path"].resolve())
+                if key in judged_by_path:
+                    raw.append({"name": item["name"], "resumed_record": judged_by_path[key]})
+                    skipped_count += 1
+                    continue
+            pending_items.append(item)
+    else:
+        if progress_csv is not None and not resume and progress_csv.exists():
+            progress_csv.unlink()
+        pending_items = items
+
     with st.status("Checking audio clips…", expanded=True) as status:
+        if progress_csv is not None:
+            status.write(f"Progress CSV: {progress_csv}")
+        if skipped_count:
+            status.write(
+                f"Resuming: skipping {skipped_count} already-judged clip(s), "
+                f"checking {len(pending_items)} remaining…"
+            )
+
         vad = None
-        if use_vad:
-            status.write("Loading Silero VAD…")
-            try:
-                vad = cc.EdgeVAD()
-            except Exception as exc:  # noqa: BLE001
-                st.warning(
-                    "Silero VAD is unavailable, so VAD edge scoring will be skipped. "
-                    f"Details: {exc}"
-                )
         timer = None
-        if use_whisper:
-            status.write(f"Loading faster-whisper ({model_name})…")
+        if pending_items:
+            if use_vad:
+                status.write("Loading Silero VAD…")
+                try:
+                    vad = cc.EdgeVAD()
+                except Exception as exc:  # noqa: BLE001
+                    st.warning(
+                        "Silero VAD is unavailable, so VAD edge scoring will be skipped. "
+                        f"Details: {exc}"
+                    )
+            if use_whisper:
+                status.write(f"Loading faster-whisper ({model_name})…")
+                try:
+                    timer = cc.WordTimer("faster-whisper", model_name, language)
+                except RuntimeError as exc:
+                    st.warning(
+                        "Whisper is unavailable, so word-boundary scoring will be skipped. "
+                        f"Details: {exc}"
+                    )
+            progress = st.progress(0.0)
             try:
-                timer = cc.WordTimer("faster-whisper", model_name, language)
-            except RuntimeError as exc:
-                st.warning(
-                    "Whisper is unavailable, so word-boundary scoring will be skipped. "
-                    f"Details: {exc}"
-                )
-        progress = st.progress(0.0)
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                for index, item in enumerate(items, start=1):
-                    status.write(f"{index}/{len(items)} · {item['name']}")
-                    if item["upload"] is not None:
-                        path = Path(tmp) / f"{index:05d}_{Path(item['name']).name}"
-                        path.write_bytes(item["upload"].getvalue())
-                    else:
-                        path = item["local_path"]
-                    entry: Dict[str, Any] = {"name": item["name"], "notes": []}
-                    try:
-                        entry["audio"], entry["sr"] = cc.load_audio(path)
-                        entry["vad_probs"] = None
-                        if vad is not None:
-                            try:
-                                entry["vad_probs"] = vad.edge_probs(entry["audio"], entry["sr"])
-                                if entry["vad_probs"] is None:
-                                    entry["notes"].append("clip too short for VAD edge check")
-                            except Exception as exc:  # noqa: BLE001
-                                entry["notes"].append(
-                                    f"vad failed: {exc} (continuing without it)"
-                                )
-                        entry["words"] = None
-                        if timer is not None:
-                            try:
-                                entry["words"] = timer.words(path)
-                            except Exception as exc:  # noqa: BLE001
-                                entry["notes"].append(
-                                    f"whisper failed: {exc} (continuing without it)"
-                                )
-                    except Exception as exc:  # noqa: BLE001
-                        entry["error"] = str(exc)
-                    raw.append(entry)
-                    progress.progress(index / len(items))
-        finally:
-            _release_models(timer, vad)
-            del timer, vad
-        status.update(label=f"Checked {len(raw)} clip(s)", state="complete", expanded=False)
+                with tempfile.TemporaryDirectory() as tmp:
+                    for index, item in enumerate(pending_items, start=1):
+                        status.write(f"{index}/{len(pending_items)} · {Path(item['name']).name}")
+                        if item["upload"] is not None:
+                            path = Path(tmp) / f"{index:05d}_{Path(item['name']).name}"
+                            path.write_bytes(item["upload"].getvalue())
+                        else:
+                            path = item["local_path"]
+                        entry: Dict[str, Any] = {"name": item["name"], "notes": []}
+                        try:
+                            entry["audio"], entry["sr"] = cc.load_audio(path)
+                            entry["vad_probs"] = None
+                            if vad is not None:
+                                try:
+                                    entry["vad_probs"] = vad.edge_probs(entry["audio"], entry["sr"])
+                                    if entry["vad_probs"] is None:
+                                        entry["notes"].append("clip too short for VAD edge check")
+                                except Exception as exc:  # noqa: BLE001
+                                    entry["notes"].append(
+                                        f"vad failed: {exc} (continuing without it)"
+                                    )
+                            entry["words"] = None
+                            if timer is not None:
+                                try:
+                                    entry["words"] = timer.words(path)
+                                except Exception as exc:  # noqa: BLE001
+                                    entry["notes"].append(
+                                        f"whisper failed: {exc} (continuing without it)"
+                                    )
+                        except Exception as exc:  # noqa: BLE001
+                            entry["error"] = str(exc)
+
+                        rec = _score_entry(entry, cfg)
+                        if progress_csv is not None:
+                            cc.append_csv_record(progress_csv, rec)
+                        raw.append(entry)
+                        progress.progress(index / len(pending_items))
+            finally:
+                _release_models(timer, vad)
+                del timer, vad
+        status.update(
+            label=f"Checked {len(pending_items)} clip(s)"
+            + (f" (skipped {skipped_count} resumed)" if skipped_count else ""),
+            state="complete",
+            expanded=False,
+        )
     return raw
 
 
 def _score(raw: List[Dict[str, Any]], cfg: cc.CutSettings) -> List[Dict[str, Any]]:
     """Cheap: re-score stored audio so sliders update instantly without re-running models."""
-    records = []
-    for entry in raw:
-        if entry.get("error"):
-            records.append({
-                "file": entry["name"], "verdict": "ERROR", "risk": None,
-                "reasons": [entry["error"]], "_words": [],
-            })
-            continue
-        rec = cc.analyse_audio(
-            entry["audio"], entry["sr"], entry["name"],
-            entry.get("words"), cfg, entry.get("notes"),
-            vad_probs=entry.get("vad_probs"),
-        )
-        rec["_audio"], rec["_sr"] = entry["audio"], entry["sr"]
-        records.append(rec)
-    return records
+    return [_score_entry(entry, cfg) for entry in raw]
 
 
 # --------------------------------------------------------------------------- #
@@ -231,7 +279,18 @@ def _downsample_envelope(audio: np.ndarray, points: int = 1600):
 
 def _edge_figure(rec: Dict[str, Any], cfg: cc.CutSettings):
     """Full-clip envelope plus zoomed waveform of the first and last moments."""
-    audio, sr = rec["_audio"], rec["_sr"]
+    audio, sr = rec.get("_audio"), rec.get("_sr")
+    if audio is None or sr is None:
+        file_path = Path(rec["file"]) if rec.get("file") else None
+        if file_path is not None and file_path.is_file():
+            try:
+                audio, sr = cc.load_audio(file_path)
+            except Exception as exc:  # noqa: BLE001
+                st.warning(f"Could not load audio preview: {exc}")
+                return
+        else:
+            st.info("Audio waveform preview is unavailable for this resumed record.")
+            return
     duration = len(audio) / sr
     zoom = min(0.8, duration / 2)
     edge_sec = cfg.edge_sec
@@ -320,7 +379,18 @@ def _render_detail(rec: Dict[str, Any], cfg: cc.CutSettings):
         st.error(rec["reasons"][0] if rec.get("reasons") else "This file could not be read.")
         return
 
-    audio, sr = rec["_audio"], rec["_sr"]
+    audio, sr = rec.get("_audio"), rec.get("_sr")
+    if audio is None or sr is None:
+        file_path = Path(rec["file"]) if rec.get("file") else None
+        if file_path is not None and file_path.is_file():
+            try:
+                audio, sr = cc.load_audio(file_path)
+            except Exception as exc:  # noqa: BLE001
+                st.warning(f"Could not load audio preview: {exc}")
+                return
+        else:
+            st.info("Audio waveform preview is unavailable for this resumed record.")
+            return
     left, right = st.columns([3, 2], gap="large")
     with left:
         st.audio(_wav_bytes(audio, sr), format="audio/wav")
@@ -482,6 +552,22 @@ def render_cut_checker():
             help="Auto-detection on very short clips can guess wrong; pick the language when you know it.",
         )
         language = {"Arabic": "ar", "English": "en", "Auto-detect": None}[language_label]
+        resume = st.checkbox(
+            "Resume from previous progress CSV (skip already judged)",
+            value=True,
+            key="cut_checker_resume",
+            help="Writes each judged clip to a CSV immediately and skips already-judged clips if re-run on the same path.",
+        )
+        progress_csv = (
+            cc.progress_csv_path(
+                local_inputs,
+                fallback_dir=Path(__file__).resolve().parent.parent / "metadata",
+            )
+            if local_inputs
+            else None
+        )
+        if progress_csv is not None:
+            st.caption(f"Progress CSV: `{progress_csv}`")
         run = st.button(
             "Check cuts", type="primary", disabled=not (files or local_inputs),
             key="cut_checker_run", use_container_width=True,
@@ -501,7 +587,8 @@ def render_cut_checker():
                     return
         if files or local_files:
             st.session_state[STATE_KEY] = _run_checks(
-                files, local_files, use_vad, use_whisper, model_name, language
+                files, local_files, use_vad, use_whisper, model_name, language,
+                cfg=cfg, progress_csv=progress_csv, resume=resume,
             )
 
     raw = st.session_state.get(STATE_KEY)

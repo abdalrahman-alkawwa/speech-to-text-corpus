@@ -44,6 +44,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 CATEGORIES = ("hesitation", "laughter", "elongation",
@@ -380,12 +381,15 @@ def summarise(reports: Sequence[SegmentReport], cats: Optional[Iterable[str]] = 
 
 
 # --------------------------------------------------------------------------- #
-# Loading segments (JSON / JSONL / CSV) and picking fields
+# Loading segments (JSON / JSONL / CSV / TXT) and picking fields
 # --------------------------------------------------------------------------- #
 def parse_upload(name: str, data: bytes) -> List[Dict[str, Any]]:
-    """Return a list of segment dicts from an uploaded .json / .jsonl / .csv file."""
+    """Return a list of segment dicts from an uploaded .json / .jsonl / .csv / .txt file."""
     text = data.decode("utf-8-sig")
-    if name.lower().endswith(".csv"):
+    lower = name.lower()
+    if lower.endswith(".txt"):
+        segs = [{"segment_id": Path(name).stem, "transcript": text.strip()}]
+    elif lower.endswith(".csv"):
         segs = [dict(r) for r in csv.DictReader(io.StringIO(text))]
     else:
         try:

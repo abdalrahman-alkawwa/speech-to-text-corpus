@@ -58,6 +58,7 @@ Silero are imported lazily) so auditing clips never pulls them in unless asked.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -679,9 +680,21 @@ CSV_COLUMNS = [
 ]
 
 
+_CSV_BOOL_FIELDS = {"low_contrast", "used_vad", "used_whisper"}
+_CSV_STR_FIELDS = {"file", "verdict", "flagged_sides", "first_word", "last_word", "reasons"}
+
+
 def public(rec: Dict[str, Any]) -> Dict[str, Any]:
     """Strip private (underscore) keys so a record is safe to write to JSON/CSV."""
     return {k: v for k, v in rec.items() if not k.startswith("_")}
+
+
+def record_to_csv_row(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert an analysis record into a flat dict matching `CSV_COLUMNS`."""
+    row = public(rec)
+    row["flagged_sides"] = ",".join(row.get("flagged_sides") or [])
+    row["reasons"] = " | ".join(row.get("reasons") or [])
+    return row
 
 
 def to_json_bytes(records: List[Dict[str, Any]]) -> bytes:
@@ -695,8 +708,91 @@ def to_csv_bytes(records: List[Dict[str, Any]]) -> bytes:
     writer = csv.DictWriter(buf, fieldnames=CSV_COLUMNS, extrasaction="ignore")
     writer.writeheader()
     for rec in records:
-        row = public(rec)
-        row["flagged_sides"] = ",".join(row.get("flagged_sides") or [])
-        row["reasons"] = " | ".join(row.get("reasons") or [])
-        writer.writerow(row)
+        writer.writerow(record_to_csv_row(rec))
     return buf.getvalue().encode("utf-8-sig")
+
+
+def append_csv_record(csv_path: Union[str, Path], rec: Dict[str, Any]) -> None:
+    """Append one analysis record to `csv_path` and flush immediately to disk."""
+    path = Path(csv_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    has_content = path.exists() and path.stat().st_size > 0
+    mode = "a" if has_content else "w"
+    encoding = "utf-8" if has_content else "utf-8-sig"
+    with open(path, mode, encoding=encoding, newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        if not has_content:
+            writer.writeheader()
+        writer.writerow(record_to_csv_row(rec))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _parse_csv_bool(value: Optional[str]) -> Optional[bool]:
+    if value is None or value == "":
+        return None
+    lowered = value.strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return None
+
+
+def _parse_csv_float(value: Optional[str]) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def load_csv_records(csv_path: Union[str, Path]) -> List[Dict[str, Any]]:
+    """Load previously written progress records from `csv_path`, skipping incomplete rows."""
+    path = Path(csv_path)
+    if not path.is_file():
+        return []
+    records: List[Dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for raw_row in reader:
+            file_val = (raw_row.get("file") or "").strip()
+            verdict_val = (raw_row.get("verdict") or "").strip()
+            if not file_val or not verdict_val:
+                continue
+            rec: Dict[str, Any] = {"file": file_val, "verdict": verdict_val}
+            flagged_raw = (raw_row.get("flagged_sides") or "").strip()
+            rec["flagged_sides"] = [s.strip() for s in flagged_raw.split(",") if s.strip()]
+            reasons_raw = (raw_row.get("reasons") or "").strip()
+            rec["reasons"] = [r.strip() for r in reasons_raw.split(" | ") if r.strip()]
+            for col in CSV_COLUMNS:
+                if col in ("file", "verdict", "flagged_sides", "reasons"):
+                    continue
+                val = raw_row.get(col)
+                if col in _CSV_BOOL_FIELDS:
+                    rec[col] = _parse_csv_bool(val)
+                elif col in _CSV_STR_FIELDS:
+                    rec[col] = val if val not in (None, "") else None
+                else:
+                    rec[col] = _parse_csv_float(val)
+            records.append(rec)
+    return records
+
+
+def progress_csv_path(
+    inputs: Iterable[Union[str, Path]],
+    fallback_dir: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Return a deterministic progress CSV path for the given local input path(s)."""
+    cleaned = [str(item).strip().strip('"').strip("'") for item in inputs if str(item).strip()]
+    if not cleaned:
+        return None
+    if len(cleaned) == 1:
+        p = Path(cleaned[0]).expanduser()
+        base_dir = p if p.is_dir() else p.parent
+        return base_dir / "cut_checker_progress.csv"
+    resolved = sorted(str(Path(item).expanduser().resolve()) for item in cleaned)
+    digest = hashlib.sha1("\n".join(resolved).encode("utf-8")).hexdigest()[:12]
+    target_dir = Path(fallback_dir) if fallback_dir is not None else Path(cleaned[0]).expanduser().parent
+    return target_dir / f"cut_checker_progress_{digest}.csv"

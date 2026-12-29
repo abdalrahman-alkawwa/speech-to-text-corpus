@@ -138,6 +138,30 @@ class TestRepetitionFinder(unittest.TestCase):
         self.assertNotIn("seg_abc_000001", seg_csv)
         self.assertIn("seg_abc_000002", seg_csv)
 
+    def test_parse_txt_segment_file(self):
+        sample = (
+            "\ufeffلان هو دلوقتي العقل المدبر، اللي فريق نادي الزمالك كله هنا بيستلم، "
+            "وهنا هو اللي بيبني اللعبه برضه. بص هنا، فتوح بيعمل ادوار دفاعيه، هو برضه "
+            "مش زايد بس بيعمل ادوار دفاعيه في حالة زيادة شيكوبانزا قدام، عشان الكورة، "
+            "الكورة دي كانت مرتده، هو اللي قافل."
+        )
+        segs = rf.parse_upload("seg_001.txt", sample.encode("utf-8"))
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0]["segment_id"], "seg_001")
+        self.assertEqual(segs[0]["__source__"], "seg_001.txt")
+        self.assertFalse(segs[0]["transcript"].startswith("\ufeff"))
+
+        text_fields = rf.guess_text_fields(segs)
+        self.assertEqual(text_fields, ["transcript"])
+        id_field = rf.pick_field(rf.string_fields(segs), rf.ID_CANDIDATES)
+        self.assertEqual(id_field, "segment_id")
+
+        reports = rf.analyse_all(segs, text_fields=text_fields, id_field=id_field)
+        summ = rf.summarise(reports)
+        self.assertEqual(summ["n_segments"], 1)
+        self.assertEqual(summ["by_category"]["word_repeat"]["instances"], 1)
+        self.assertEqual(reports[0].merged[0].key, "الكوره")
+
     def test_repetitions_page_imports_cleanly(self):
         from src import Repetitions  # noqa: F401
 
